@@ -10,7 +10,6 @@ repository = "https://github.com/riseno/laravel-mailers"
 homepage = "https://packages.atomesh.io/packages/laravel-mailers"
 keywords = ["laravel", "email", "mandrill", "mailjet", "mailtrap"]
 categories = ["web-programming", "email"]
-publish = false
 exclude = [".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]

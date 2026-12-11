@@ -1,7 +1,21 @@
 # laravel-mailers: API sketch
 
-Written before the code, as the owner asked. It says what an application writes, and why each
-piece looks the way it does. The shipped API is in `docs/api.md`.
+Written before the code, as the owner asked, and kept as the design the crate grew from. It says
+what an application writes, and why each piece looks the way it does. The shipped API is in
+`docs/api.md`; where the two differ, `docs/api.md` is right. What the security review and the
+dogfood test changed since:
+
+- URL attachments are downloaded by the crate from public addresses only, at most 5 HTTPS
+  redirects, within the email's 25 MiB; an internal address is refused.
+- Each application's mailers build their own HTTP clients, so applications in parallel tests don't
+  share connections.
+- Every `endpoint` is the service's origin, a `String`.
+- `laravel_mailers::refused(&error)` tells a refusal from a failure worth retrying, and
+  `laravel_mailers::testing::webhook` signs a test's webhook delivery as each service does.
+- The app refuses to start with `MAILERS_WEBHOOK_RETENTION_DAYS` under 4, a `MANDRILL_WEBHOOK_URL`
+  that isn't a URL, or a `MAILJET_WEBHOOK_SECRET` under 32 characters; the Mailjet secret is the
+  basic auth password only, never part of the path, and a body is read only after the checks.
+- There is no `SendAt`: the queue's `delay` is the one way to send later.
 
 ## What the framework gives a transport
 
@@ -158,8 +172,9 @@ pub async fn suppress(event: Event<Bounced>) -> laravel::Result<()> {
 
 The framework's `mail::fake()` records email before any transport, so these transports need
 nothing of their own: assert the options with `email.option::<T>()` on the recorded email
-(`SentEmail` dereferences to `Email`). The package's own tests answer the services with
-`laravel::http::client::fake()` and send signed webhooks to the routes.
+(`SentEmail` dereferences to `Email`), or a template with its getters. The fake runs no transport
+checks, so `laravel::http::client::fake()` answers the services to run them, and
+`laravel_mailers::testing::webhook` signs a delivery for the routes.
 
 ## Left out, on purpose
 

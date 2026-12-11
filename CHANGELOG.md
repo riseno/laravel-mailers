@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
+
+Mandrill, Mailjet, MailerSend and Mailtrap mail transports for Laravel Rust, over each service's
+HTTPS API, each behind its own feature (none on by default), with their verified webhooks.
 
 - The `mandrill`, `mailjet`, `mailersend` and `mailtrap` features, each a mailer named after the
   service, configured from its key in the environment: every email field, the framework's tags as
