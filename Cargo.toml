@@ -39,6 +39,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
 thiserror = "2"
+# Resolves a URL attachment's host, so the download refuses an internal address.
+tokio = { version = "1", features = ["net"] }
 tracing = "0.1"
 url = "2"
 

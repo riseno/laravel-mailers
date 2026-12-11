@@ -13,7 +13,8 @@ use laravel::errors::Status;
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
 pub enum Error {
-    /// A mailer's key, or the Mailtrap sandbox's inbox, isn't set: the mailer and the variable.
+    /// A mailer's key, the Mailtrap sandbox's inbox, or the sandbox switch for an inbox, isn't
+    /// set: the mailer and the variable.
     #[error("the `{mailer}` mailer can't send until {variable} is set")]
     #[status(500)]
     NotConfigured {

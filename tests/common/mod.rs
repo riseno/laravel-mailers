@@ -44,6 +44,9 @@ pub const ENV: &[(&str, &str)] = &[
     ("MAILJET_WEBHOOK_SECRET", MAILJET_WEBHOOK_SECRET),
     ("MAILERSEND_WEBHOOK_SECRET", MAILERSEND_WEBHOOK_SECRET),
     ("MAILTRAP_WEBHOOK_SECRET", MAILTRAP_WEBHOOK_SECRET),
+    // The fixtures are dated as the services' documentation has them, years back, and an event
+    // older than the retention is refused as a replay. The tests of that and of pruning set a week.
+    ("MAILERS_WEBHOOK_RETENTION_DAYS", "36500"),
 ];
 
 /// An instance with the tests' variables and `extra` on top, and no database, for tests that only
@@ -277,11 +280,16 @@ pub fn json_fixture(path: &str) -> Value {
 /// Mandrill's form body for these events and its `X-Mandrill-Signature`, as its documentation
 /// signs: the URL, then each field's name and value, HMAC-SHA1 with the webhook's key, in base64.
 pub fn mandrill_delivery(events: &Value, key: &str) -> (String, String) {
+    mandrill_delivery_to(MANDRILL_WEBHOOK_URL, events, key)
+}
+
+/// Mandrill's delivery of these events to `url`.
+pub fn mandrill_delivery_to(url: &str, events: &Value, key: &str) -> (String, String) {
     let events = events.to_string();
     let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
     let signature = STANDARD.encode(hmac::sign(
         &key,
-        format!("{MANDRILL_WEBHOOK_URL}mandrill_events{events}").as_bytes(),
+        format!("{url}mandrill_events{events}").as_bytes(),
     ));
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("mandrill_events", &events)

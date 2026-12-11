@@ -27,7 +27,7 @@ async fn kinds(cluster: &common::Cluster) -> Vec<String> {
 
 #[cfg(feature = "mandrill")]
 mod mandrill {
-    use common::{MANDRILL_WEBHOOK_KEY, cluster_with, mandrill_delivery};
+    use common::{MANDRILL_WEBHOOK_KEY, cluster_with, mandrill_delivery, mandrill_delivery_to};
     use laravel::axum::http::Method;
     use laravel::testing::TestResponse;
 
@@ -126,6 +126,45 @@ mod mandrill {
         assert_eq!(cluster.stored().await, 9);
     }
 
+    /// The URL Mandrill signs is APP_URL's (or MANDRILL_WEBHOOK_URL), never one that the
+    /// request's own `Host` header makes up.
+    #[tokio::test]
+    async fn the_signed_url_doesnt_come_from_the_requests_host() {
+        let cluster = cluster(1).await;
+        // The test client sends a `Host` header's request with APP_URL's scheme.
+        let (body, signature) = mandrill_delivery_to(
+            "https://attacker.example/laravel-mailers/mandrill",
+            &json!([json_fixture("mandrill/events.json")[2]]),
+            MANDRILL_WEBHOOK_KEY,
+        );
+
+        cluster
+            .app()
+            .post("/laravel-mailers/mandrill")
+            .header("host", "attacker.example")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("x-mandrill-signature", signature)
+            .body(body)
+            .await
+            .assert_forbidden();
+        assert_eq!(cluster.stored().await, 0);
+    }
+
+    /// One statement stores the batch, and an event in it twice is stored and dispatched once,
+    /// on every database's `insert_or_ignore`.
+    #[tokio::test]
+    async fn an_event_twice_in_one_batch_is_processed_once() {
+        let cluster = cluster(1).await;
+        let bounce = json_fixture("mandrill/events.json")[2].clone();
+        let (body, signature) =
+            mandrill_delivery(&json!([bounce.clone(), bounce]), MANDRILL_WEBHOOK_KEY);
+
+        post(cluster.app(), &body, &signature).await.assert_ok();
+
+        assert_eq!(kinds(&cluster).await, ["bounced"]);
+        assert_eq!(cluster.stored().await, 1);
+    }
+
     #[tokio::test]
     async fn without_its_key_the_webhook_isnt_there() {
         let cluster = cluster_with(1, &[("MANDRILL_WEBHOOK_KEY", "")]).await;
@@ -186,8 +225,11 @@ mod mailjet {
         assert_eq!(delivered["tags"], json!(["shipping"]));
     }
 
+    /// Mailjet signs nothing, so its secret goes as basic auth only. In the URL's path, which
+    /// the framework writes on every request's log line and trace, anyone who reads the logs
+    /// could forge bounces with it.
     #[tokio::test]
-    async fn one_event_may_carry_the_secret_in_its_url_instead() {
+    async fn the_secret_is_taken_as_basic_auth_never_in_the_url() {
         let cluster = cluster(1).await;
         let bounce = json_fixture("mailjet/events.json")[3].to_string();
 
@@ -196,15 +238,7 @@ mod mailjet {
             .post(format!("/laravel-mailers/mailjet/{MAILJET_WEBHOOK_SECRET}"))
             .body(bounce.clone())
             .await
-            .assert_ok();
-        assert_eq!(kinds(&cluster).await, ["bounced"]);
-
-        cluster
-            .app()
-            .post("/laravel-mailers/mailjet/guess")
-            .body(bounce.clone())
-            .await
-            .assert_forbidden();
+            .assert_not_found();
         cluster
             .app()
             .post("/laravel-mailers/mailjet")
@@ -215,10 +249,22 @@ mod mailjet {
             .app()
             .post("/laravel-mailers/mailjet")
             .header("authorization", mailjet_authorization("guess"))
-            .body(bounce)
+            .body(bounce.clone())
             .await
             .assert_unauthorized();
-        assert_eq!(cluster.stored().await, 1);
+        assert_eq!(cluster.stored().await, 0);
+
+        cluster
+            .app()
+            .post("/laravel-mailers/mailjet")
+            .header(
+                "authorization",
+                mailjet_authorization(MAILJET_WEBHOOK_SECRET),
+            )
+            .body(bounce)
+            .await
+            .assert_ok();
+        assert_eq!(kinds(&cluster).await, ["bounced"]);
     }
 }
 
@@ -280,14 +326,29 @@ mod mailersend {
             .assert_forbidden();
         assert_eq!(cluster.stored().await, 0);
     }
+
+    /// MailerSend sends one event a request, so an unsigned body is read only up to what one
+    /// event can be, not the 32 MiB a Mandrill batch can.
+    #[tokio::test]
+    async fn a_body_larger_than_one_event_isnt_read() {
+        let cluster = cluster(1).await;
+
+        cluster
+            .app()
+            .post("/laravel-mailers/mailersend")
+            .header("signature", "0".repeat(64))
+            .body(" ".repeat(2 * 1024 * 1024))
+            .await
+            .assert_status(413);
+    }
 }
 
 #[cfg(feature = "mailtrap")]
 mod mailtrap {
-    use common::{MAILTRAP_WEBHOOK_SECRET, sha256_signature};
+    use common::{MAILTRAP_WEBHOOK_SECRET, cluster_with, sha256_signature};
     use laravel::queue;
     use laravel::testing::TestResponse;
-    use laravel::time::ToSpan;
+    use laravel::time::{Timestamp, ToSpan};
     use laravel_mailers::ProcessWebhook;
 
     use super::*;
@@ -367,8 +428,12 @@ mod mailtrap {
 
     #[tokio::test]
     async fn the_events_are_queued_for_a_worker_and_pruned_once_processed() {
-        let cluster = cluster(1).await;
+        let cluster = cluster_with(1, &[("MAILERS_WEBHOOK_RETENTION_DAYS", "7")]).await;
         let body = common::fixture("mailtrap/events.json");
+        // An hour after the fixture's events.
+        cluster
+            .app()
+            .travel_to(Timestamp::from_second(1_728_673_300).unwrap());
 
         let queued = cluster.run(async || queue::fake()).await;
         post(cluster.app(), &body, "application/json")
@@ -406,6 +471,50 @@ mod mailtrap {
             .command("mailers:prune")
             .await
             .assert_successful();
+        assert_eq!(cluster.stored().await, 0);
+    }
+
+    /// No service's signature carries a time, so a delivery captured once verifies forever, and
+    /// only its stored events made it a repeat. Once they're pruned, its events are older than
+    /// the retention, which the route refuses.
+    #[tokio::test]
+    async fn a_delivery_replayed_after_its_events_are_pruned_isnt_processed_again() {
+        let cluster = cluster_with(1, &[("MAILERS_WEBHOOK_RETENTION_DAYS", "7")]).await;
+        let now = Timestamp::from_second(1_765_000_000).unwrap();
+        cluster.app().travel_to(now);
+        let event = |id: &str, at: Timestamp| json!({ "event": "bounce", "message_id": "m1", "email": "ada@example.com", "timestamp": at.as_second(), "event_id": id });
+        let body = json!({ "events": [event("e1", now)] }).to_string();
+        let late =
+            json!({ "events": [event("e2", now.checked_sub(144.hours()).unwrap())] }).to_string();
+
+        post(cluster.app(), &body, "application/json")
+            .await
+            .assert_ok();
+        post(cluster.app(), &late, "application/json")
+            .await
+            .assert_ok();
+        assert_eq!(
+            kinds(&cluster).await,
+            ["bounced", "bounced"],
+            "a retry days late is taken"
+        );
+
+        cluster.app().travel(8.days());
+        cluster
+            .app()
+            .command("mailers:prune")
+            .await
+            .assert_successful();
+        assert_eq!(cluster.stored().await, 0);
+        post(cluster.app(), &body, "application/json")
+            .await
+            .assert_ok();
+
+        assert_eq!(
+            kinds(&cluster).await,
+            ["bounced", "bounced"],
+            "the replay changed nothing"
+        );
         assert_eq!(cluster.stored().await, 0);
     }
 }

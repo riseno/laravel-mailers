@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Category, address, addresses, files, headers, metadata, one_reply_to, refused,
-    rejection, template_only,
+    CLIENT, address, addresses, category, files, headers, metadata, one_reply_to, refused,
+    rejection, screened, template_only,
 };
 use crate::{Error, Mailtrap};
 
@@ -92,6 +92,14 @@ impl MailtrapTransport {
                 .to_owned()
         };
         if !self.settings.sandbox {
+            // An inbox means the sandbox was meant, so it never sends for real.
+            if self.settings.inbox_id.is_some() {
+                return Err(Error::NotConfigured {
+                    mailer: self.mailer.clone(),
+                    variable: "MAILTRAP_SANDBOX",
+                }
+                .into());
+            }
             return Ok(format!(
                 "{}/api/send",
                 endpoint("https://send.api.mailtrap.io")
@@ -104,11 +112,22 @@ impl MailtrapTransport {
             }
             .into());
         };
+        let endpoint = endpoint("https://sandbox.api.mailtrap.io");
+        // A sandbox never sends for real, even with the sending streams' origin by mistake.
+        let sending = url::Url::parse(&endpoint).is_ok_and(|url| {
+            matches!(
+                url.host_str(),
+                Some("send.api.mailtrap.io" | "bulk.api.mailtrap.io")
+            )
+        });
+        if sending {
+            return Err(refused(format!(
+                "the `{}` mailer sends to a sandbox, so its endpoint can't be the sending API's {endpoint}",
+                self.mailer
+            )));
+        }
 
-        Ok(format!(
-            "{}/api/send/{inbox}",
-            endpoint("https://sandbox.api.mailtrap.io")
-        ))
+        Ok(format!("{endpoint}/api/send/{inbox}"))
     }
 }
 
@@ -125,6 +144,7 @@ impl Transport for MailtrapTransport {
             .send()
             .await
             .map_err(|error| super::unreachable("Mailtrap", error))?;
+        let response = screened("Mailtrap", response, &[&self.settings.key])?;
         let result = response.json::<Value>().unwrap_or_default();
         if !response.successful() {
             // `{"success": false, "errors": ["..."]}`, or field errors as an object.
@@ -185,7 +205,7 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     if !metadata.is_empty() {
         fields.insert("custom_variables".into(), metadata.into());
     }
-    if let Some(category) = email.option::<Category>()? {
+    if let Some(category) = category(email)? {
         fields.insert("category".into(), category.name().into());
     }
 
@@ -222,4 +242,33 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     }
 
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sandbox_never_sends_through_the_sending_apis() {
+        let url = |settings: Mailtrap| MailtrapTransport::new("mailtrap", settings).url();
+
+        assert_eq!(
+            url(Mailtrap::new("token").sandbox(42)).unwrap(),
+            "https://sandbox.api.mailtrap.io/api/send/42"
+        );
+        assert_eq!(
+            url(Mailtrap::new("token")
+                .sandbox(42)
+                .endpoint("https://mailtrap.proxy.test/"))
+            .unwrap(),
+            "https://mailtrap.proxy.test/api/send/42"
+        );
+        for sending in [
+            "https://send.api.mailtrap.io",
+            "https://BULK.api.mailtrap.io/",
+        ] {
+            let error = url(Mailtrap::new("token").sandbox(42).endpoint(sending)).unwrap_err();
+            assert!(error.to_string().contains("sandbox"), "{error}");
+        }
+    }
 }

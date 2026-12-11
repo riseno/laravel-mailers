@@ -3,17 +3,19 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use laravel::axum::body::Body;
 use laravel::time::Timestamp;
 use ring::hmac;
 use serde_json::Value;
 
-use super::webhook::{Delivery, hash, malformed, rejected, secret, skip, strings, text};
+use super::webhook::{Delivery, MAX_BODY, hash, malformed, rejected, secret, skip, strings, text};
 use crate::events::{Activity, Kind};
 use crate::{MailersConfig, Service};
 
-pub(crate) fn receive(
+pub(crate) async fn receive(
     config: &MailersConfig,
-    delivery: &Delivery,
+    delivery: Delivery,
+    body: Body,
 ) -> laravel::Result<Vec<Activity>> {
     let key = secret(
         config.mandrill_webhook_key.as_deref(),
@@ -23,14 +25,18 @@ pub(crate) fn receive(
     if delivery.head {
         return Ok(Vec::new());
     }
+    let delivery = delivery.read(body, MAX_BODY).await?;
     let fields: Vec<(String, String)> = url::form_urlencoded::parse(&delivery.body)
         .into_owned()
         .collect();
+    // APP_URL's, not the request's host, which the client names.
     let url = config.mandrill_webhook_url.clone().unwrap_or_else(|| {
-        laravel::url::to(&format!(
-            "{}/mandrill",
-            config.webhook_path.trim_end_matches('/')
-        ))
+        let path = format!("{}/mandrill", config.webhook_path.trim_matches('/'));
+        format!(
+            "{}/{}",
+            laravel::config().app.url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
     });
     let signature = delivery.header("x-mandrill-signature").unwrap_or_default();
     if !signed(key, &url, &fields, signature) {

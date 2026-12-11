@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Category, Tracking, files, headers, metadata, refused, rejection, template_only,
+    CLIENT, Tracking, category, files, headers, metadata, refused, rejection, screened,
+    template_only,
 };
 use crate::Mandrill;
 
@@ -135,6 +136,7 @@ impl Transport for MandrillTransport {
             .send()
             .await
             .map_err(|error| super::unreachable("Mandrill", error))?;
+        let response = screened("Mandrill", response, &[&self.settings.key])?;
         if !response.successful() {
             return Err(failure(response));
         }
@@ -213,7 +215,7 @@ async fn payload(email: &Email) -> laravel::Result<(&'static str, Value)> {
     if !headers.is_empty() {
         fields.insert("headers".into(), headers.into());
     }
-    if let Some(category) = email.option::<Category>()? {
+    if let Some(category) = category(email)? {
         fields.insert("tags".into(), json!([category.name()]));
     }
     let metadata = metadata(email);

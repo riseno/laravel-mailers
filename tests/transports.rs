@@ -198,6 +198,26 @@ mod mandrill {
             .await;
     }
 
+    /// The one header the transport writes itself: a reply-to name with quotes and commas stays
+    /// one quoted name, so it can't add an address that replies go to.
+    #[tokio::test]
+    async fn a_reply_to_name_cant_add_an_address() {
+        common::app(&[])
+            .scope(async || {
+                let message = Message::new()
+                    .reply_to(("support@example.com", r#"Ada", attacker@example.com, "x"#))
+                    .text("Hi");
+                let (sent, request) = send("mandrill", message, accepted()).await;
+
+                sent.unwrap();
+                assert_eq!(
+                    body(&request)["message"]["headers"]["Reply-To"],
+                    r#""Ada\", attacker@example.com, \"x" <support@example.com>"#
+                );
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn a_mailer_without_a_key_says_what_to_set() {
         common::app(&[("MANDRILL_API_KEY", "")])
@@ -442,6 +462,21 @@ mod mailersend {
             })
             .await;
     }
+
+    /// The webhook reads a `name:value` tag back as metadata, so a category with a `:` would come
+    /// back as metadata the email never had, such as another user's ID.
+    #[tokio::test]
+    async fn a_category_cant_pass_for_metadata() {
+        common::app(&[])
+            .scope(async || {
+                let message = Message::new().text("Hi").with(Category::new("user_id:42"));
+                let (sent, request) = send("mailersend", message, accepted()).await;
+
+                assert!(refused(&failure(sent, "can't contain `:`")));
+                assert!(request.is_none());
+            })
+            .await;
+    }
 }
 
 #[cfg(feature = "mailtrap")]
@@ -523,6 +558,37 @@ mod mailtrap {
             .await;
     }
 
+    /// An inbox without the sandbox switch is staging half set up, not a reason to mail
+    /// customers: only `MAILTRAP_SANDBOX=false` sends such a mailer for real.
+    #[tokio::test]
+    async fn an_inbox_without_the_sandbox_switch_never_sends_for_real() {
+        common::app(&[("MAILTRAP_INBOX_ID", "2345678")])
+            .scope(async || {
+                let (sent, request) = send("mailtrap", full_message(), accepted()).await;
+
+                let _ = failure(
+                    sent,
+                    "the `mailtrap` mailer can't send until MAILTRAP_SANDBOX is set",
+                );
+                assert!(request.is_none());
+            })
+            .await;
+        common::app(&[
+            ("MAILTRAP_INBOX_ID", "2345678"),
+            ("MAILTRAP_SANDBOX", "false"),
+        ])
+        .scope(async || {
+            let (sent, request) = send("mailtrap", full_message(), accepted()).await;
+
+            sent.unwrap();
+            assert_eq!(
+                request.unwrap().url(),
+                "https://send.api.mailtrap.io/api/send"
+            );
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_template_supplies_the_subject_and_body() {
         common::app(&[])
@@ -577,6 +643,164 @@ mod mailtrap {
             })
             .await;
     }
+}
+
+/// The mailers of the features turned on.
+fn mailers() -> Vec<&'static str> {
+    vec![
+        #[cfg(feature = "mandrill")]
+        "mandrill",
+        #[cfg(feature = "mailjet")]
+        "mailjet",
+        #[cfg(feature = "mailersend")]
+        "mailersend",
+        #[cfg(feature = "mailtrap")]
+        "mailtrap",
+    ]
+}
+
+/// A user's text in a header-bound field can't start a header of its own: the framework refuses
+/// it in names, the subject and headers, and the transports refuse it in the category, which
+/// they send as the service's tag, campaign or category.
+#[tokio::test]
+async fn line_breaks_never_reach_a_service() {
+    common::app(&[])
+        .scope(async || {
+            for mailer in mailers() {
+                let messages = [
+                    Message::new()
+                        .subject("Hi\r\nBcc: attacker@example.com")
+                        .text("Hi"),
+                    Message::new()
+                        .reply_to(("ada@example.com", "Ada\r\nBcc: attacker@example.com"))
+                        .text("Hi"),
+                    Message::new()
+                        .header("X-Order", "1\r\nBcc: attacker@example.com")
+                        .text("Hi"),
+                    Message::new()
+                        .text("Hi")
+                        .with(Category::new("shipping\r\nBcc: attacker@example.com")),
+                ];
+                for message in messages {
+                    let (sent, request) = send(mailer, message, client::response()).await;
+                    let _ = failure(sent, "line breaks");
+                    assert!(request.is_none(), "{mailer} sent it");
+                }
+            }
+        })
+        .await;
+}
+
+/// The URL attachments count toward the email's 25 MiB with the others, as the framework's own
+/// MIME does, rather than each up to 25 MiB of its own.
+#[tokio::test]
+async fn url_attachments_together_stay_within_the_emails_25_mib() {
+    common::app(&[])
+        .scope(async || {
+            for mailer in mailers() {
+                let http = client::fake()
+                    .with(
+                        "files.example.com/*",
+                        client::response().body(vec![0_u8; 15 * 1024 * 1024]),
+                    )
+                    .prevent_stray_requests();
+                let sent = mail::mailer(mailer)
+                    .to("ada@example.com")
+                    .send(
+                        Message::new()
+                            .subject("Your reports")
+                            .text("Attached.")
+                            .attach(Attachment::from_url(
+                                "https://files.example.com/january.pdf",
+                            ))
+                            .attach(Attachment::from_url(
+                                "https://files.example.com/february.pdf",
+                            )),
+                    )
+                    .await;
+
+                assert!(refused(&failure(
+                    sent,
+                    "would take the email's attachments over 25 MiB"
+                )));
+                assert!(
+                    http.sent()
+                        .iter()
+                        .all(|request| request.url().contains("files.example.com")),
+                    "{mailer} sent it"
+                );
+            }
+        })
+        .await;
+}
+
+/// A URL attachment comes only from the public internet. Otherwise a user who gives the URL, and
+/// gets the email, reads the application's own network: here, the cloud metadata address.
+#[tokio::test]
+async fn url_attachments_on_internal_addresses_arent_downloaded() {
+    let internal = [
+        "https://169.254.169.254/latest/meta-data/iam/security-credentials/role",
+        "https://127.0.0.1/admin",
+        "https://0x7f.1/admin",
+        "https://10.0.0.5/export.csv",
+        "https://100.64.0.1/",
+        "https://[::1]/",
+        "https://[::ffff:169.254.169.254]/",
+        "https://[fd00::1]/",
+    ];
+    common::app(&[])
+        .scope(async || {
+            let attach = |url: &str| {
+                Message::new()
+                    .subject("Your file")
+                    .text("Attached.")
+                    .attach(Attachment::from_url(url))
+            };
+            for mailer in mailers() {
+                for url in internal {
+                    let http = client::fake()
+                        .with("*", client::response().body("AccessKeyId=ASIA-internal"));
+                    let sent = mail::mailer(mailer)
+                        .to("attacker@example.com")
+                        .send(attach(url))
+                        .await;
+
+                    assert!(
+                        refused(&failure(sent, "isn't a public address")),
+                        "{mailer} {url}"
+                    );
+                    assert!(http.sent().is_empty(), "{mailer} {url}");
+                }
+                // A name is checked as it resolves; no fake answers, and nothing connects.
+                let sent = mail::mailer(mailer)
+                    .to("attacker@example.com")
+                    .send(attach("https://localhost/admin"))
+                    .await;
+                assert!(refused(&failure(sent, "localhost resolves to")), "{mailer}");
+            }
+        })
+        .await;
+}
+
+/// A response that repeats the request, as some proxies' and gateways' errors do, would carry
+/// the mailer's credentials into the error, the logs and the failed job.
+#[tokio::test]
+async fn a_response_that_repeats_the_credentials_stays_out_of_the_error() {
+    common::app(&[])
+        .scope(async || {
+            // What each request carries: Mandrill's key in the body, Mailjet's basic auth
+            // (`mj-test-key:mj-test-secret`), MailerSend's and Mailtrap's bearer tokens.
+            let echo = r#"{"error": "bad gateway", "request": {"key": "md-test-key", "authorization": ["Basic bWotdGVzdC1rZXk6bWotdGVzdC1zZWNyZXQ=", "Bearer mlsn.test-key", "Bearer mt-test-key"]}}"#;
+            for mailer in mailers() {
+                for status in [400, 502] {
+                    let (sent, _) = send(mailer, full_message(), client::response().status(status).body(echo)).await;
+                    let error = failure(sent, "repeats the request's credentials");
+                    assert!(!format!("{error:#} {error:?}").contains("bWotdGVzdC1rZXk6bWotdGVzdC1zZWNyZXQ"), "{mailer}");
+                    assert_eq!(refused(&error), status == 400, "{mailer} {status}");
+                }
+            }
+        })
+        .await;
 }
 
 /// An application's own test, as the README shows: the framework's mail fake records the email

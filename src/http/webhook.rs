@@ -11,7 +11,7 @@
     )
 )]
 
-use laravel::axum::body::{Bytes, to_bytes};
+use laravel::axum::body::{Body, Bytes, to_bytes};
 use laravel::axum::extract::Request;
 use laravel::axum::http::{HeaderMap, Method};
 use laravel::config::Section;
@@ -34,32 +34,36 @@ pub(crate) const MAX_BODY: usize = 32 * 1024 * 1024;
 /// let url = laravel::url::to("/laravel-mailers/mandrill"); // https://example.com/laravel-mailers/mandrill
 /// ```
 ///
-/// A Mailjet URL may end with the secret, `/laravel-mailers/mailjet/{secret}`. `HEAD` answers
-/// `200` for a configured service, as Mandrill checks a new URL with it.
+/// `HEAD` answers `200` for a configured service, as Mandrill checks a new URL with it. No secret
+/// goes in the URL, whose path the framework logs: Mailjet's is its basic auth password. An event
+/// older than `MAILERS_WEBHOOK_RETENTION_DAYS` is left out: no service's signature carries a
+/// time, so it could be a captured delivery replayed after its events were pruned.
 ///
 /// # Errors
 ///
 /// Answers `404` for a service whose secret isn't set (or whose feature is off), `401` or `403`
 /// for a delivery without the right credentials or signature, `400` for a body that isn't the
-/// service's, `413` past 32 MiB, and `500` when the events can't be stored or queued, so the
-/// service sends them again.
+/// service's, `413` past 32 MiB (1 MiB for MailerSend, which sends one event a request), and
+/// `500` when the events can't be stored or queued, so the service sends them again. The body
+/// is read only once the service, its secret and Mailjet's credentials check out.
 pub async fn webhook(
-    Params((service, token)): Params<(String, Option<String>)>,
+    Params(service): Params<String>,
     config: Section<MailersConfig>,
     request: Request,
 ) -> laravel::Result<&'static str> {
     let (parts, body) = request.into_parts();
-    let body = to_bytes(body, MAX_BODY)
-        .await
-        .map_err(|_| laravel::abort(413))?;
     let delivery = Delivery {
         head: parts.method == Method::HEAD,
         headers: parts.headers,
-        token,
-        body,
+        body: Bytes::new(),
     };
 
-    let activities = receive(&service, &config, &delivery)?;
+    let oldest = config.retained_since()?;
+    let activities: Vec<Activity> = receive(&service, &config, delivery, body)
+        .await?
+        .into_iter()
+        .filter(|activity| activity.at >= oldest || replayed(activity))
+        .collect();
     if !activities.is_empty() {
         let ids = webhook_event::store(&activities).await?;
         tracing::info!(service, events = ids.len(), "Received mail webhook events");
@@ -70,37 +74,55 @@ pub async fn webhook(
 }
 
 /// Checks the delivery and reads its events, with the service's own rules.
-fn receive(
+async fn receive(
     service: &str,
     config: &MailersConfig,
-    delivery: &Delivery,
+    delivery: Delivery,
+    body: Body,
 ) -> laravel::Result<Vec<Activity>> {
     match service {
         #[cfg(feature = "mandrill")]
-        "mandrill" => super::mandrill::receive(config, delivery),
+        "mandrill" => super::mandrill::receive(config, delivery, body).await,
         #[cfg(feature = "mailjet")]
-        "mailjet" => super::mailjet::receive(config, delivery),
+        "mailjet" => super::mailjet::receive(config, delivery, body).await,
         #[cfg(feature = "mailersend")]
-        "mailersend" => super::mailersend::receive(config, delivery),
+        "mailersend" => super::mailersend::receive(config, delivery, body).await,
         #[cfg(feature = "mailtrap")]
-        "mailtrap" => super::mailtrap::receive(config, delivery),
+        "mailtrap" => super::mailtrap::receive(config, delivery, body).await,
         _ => {
-            let _ = (config, delivery);
+            let _ = (config, delivery, body);
             Err(laravel::abort(404))
         }
     }
+}
+
+/// Leave out an event older than the events kept: it could only be a replay.
+fn replayed(activity: &Activity) -> bool {
+    tracing::warn!(
+        service = %activity.service,
+        event = activity.kind.as_str(),
+        at = %activity.at,
+        "Skipped a mail webhook event older than MAILERS_WEBHOOK_RETENTION_DAYS, as a replay"
+    );
+    false
 }
 
 /// A delivery, read whole so a signature is checked against the bytes the service signed.
 pub(crate) struct Delivery {
     pub(crate) head: bool,
     pub(crate) headers: HeaderMap,
-    /// The URL's segment after the service.
-    pub(crate) token: Option<String>,
     pub(crate) body: Bytes,
 }
 
 impl Delivery {
+    /// Reads the body, up to `limit` bytes, once the headers passed the service's checks.
+    pub(crate) async fn read(mut self, body: Body, limit: usize) -> laravel::Result<Self> {
+        self.body = to_bytes(body, limit)
+            .await
+            .map_err(|_| laravel::abort(413))?;
+        Ok(self)
+    }
+
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.to_str().ok()
     }
@@ -146,12 +168,13 @@ pub(crate) fn signed_sha256_hex(secret: &str, body: &[u8], signature: &str) -> b
 
 fn hex(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
-    if !text.len().is_multiple_of(2) {
+    // `from_str_radix` also takes a sign, so `+c` would pass for `0c`.
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
         .collect()
 }
 
@@ -264,5 +287,12 @@ mod tests {
         assert!(!signed_sha256_hex("other", b"hello", signature));
         assert!(!signed_sha256_hex("secret", b"hello", "zz"));
         assert!(!signed_sha256_hex("secret", b"hello", ""));
+        // Only hex digits: `+c` would parse as `0c`, so one tag would have many spellings.
+        assert!(signature.contains("0c3b"));
+        assert!(!signed_sha256_hex(
+            "secret",
+            b"hello",
+            &signature.replace("0c3b", "+c3b")
+        ));
     }
 }

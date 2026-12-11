@@ -1,29 +1,33 @@
 //! Mailjet's webhook: one JSON event, or a list of them when "group events" is on. Mailjet signs
-//! nothing, so the URL carries the secret, as basic auth or its last segment.
+//! nothing, so the URL carries the secret as its basic auth password, which isn't logged.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use laravel::axum::body::Body;
 use laravel::time::Timestamp;
+use ring::digest;
 use serde_json::Value;
 use subtle::ConstantTimeEq;
 
-use super::webhook::{Delivery, hash, rejected, secret, skip, strings, text};
+use super::webhook::{Delivery, MAX_BODY, hash, secret, skip, strings, text};
 use crate::events::{Activity, Kind};
 use crate::{MailersConfig, Service};
 
-pub(crate) fn receive(
+pub(crate) async fn receive(
     config: &MailersConfig,
-    delivery: &Delivery,
+    delivery: Delivery,
+    body: Body,
 ) -> laravel::Result<Vec<Activity>> {
     let secret = secret(
         config.mailjet_webhook_secret.as_deref(),
         "Mailjet",
         "MAILJET_WEBHOOK_SECRET",
     )?;
-    authorize(secret, delivery)?;
+    authorize(secret, &delivery)?;
     if delivery.head {
         return Ok(Vec::new());
     }
+    let delivery = delivery.read(body, MAX_BODY).await?;
     let events = match delivery.json()? {
         Value::Array(events) => events,
         event => vec![event],
@@ -32,19 +36,8 @@ pub(crate) fn receive(
     Ok(events.iter().filter_map(activity).collect())
 }
 
-/// Checks the secret as the URL's last segment, or else as the basic auth password with any
-/// user name.
+/// Checks the secret as the basic auth password, with any user name.
 fn authorize(secret: &str, delivery: &Delivery) -> laravel::Result<()> {
-    if let Some(token) = &delivery.token {
-        return if same(token, secret) {
-            Ok(())
-        } else {
-            Err(rejected(
-                "mailjet",
-                "the URL's secret doesn't match MAILJET_WEBHOOK_SECRET",
-            ))
-        };
-    }
     let password = delivery
         .header("authorization")
         .and_then(|value| value.strip_prefix("Basic "))
@@ -66,8 +59,13 @@ fn authorize(secret: &str, delivery: &Delivery) -> laravel::Result<()> {
     Err(laravel::abort(401).with_header("www-authenticate", "Basic realm=\"mailjet\""))
 }
 
+/// Compared as SHA-256 digests in constant time, so not even the secret's length shows.
 fn same(sent: &str, expected: &str) -> bool {
-    sent.as_bytes().ct_eq(expected.as_bytes()).into()
+    let digest = |text: &str| digest::digest(&digest::SHA256, text.as_bytes());
+    digest(sent)
+        .as_ref()
+        .ct_eq(digest(expected).as_ref())
+        .into()
 }
 
 fn activity(event: &Value) -> Option<Activity> {
@@ -123,7 +121,7 @@ mod tests {
 
     use super::*;
 
-    fn delivery(authorization: Option<&str>, token: Option<&str>) -> Delivery {
+    fn delivery(authorization: Option<&str>) -> Delivery {
         let mut headers = HeaderMap::new();
         if let Some(authorization) = authorization {
             headers.insert("authorization", authorization.parse().unwrap());
@@ -131,7 +129,6 @@ mod tests {
         Delivery {
             head: false,
             headers,
-            token: token.map(Into::into),
             body: Default::default(),
         }
     }
@@ -141,39 +138,22 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_is_the_basic_auth_password_or_the_urls_last_segment() {
-        // `mailjet:s3cret` and `anyone:s3cret`
-        assert_eq!(
-            status(authorize(
-                "s3cret",
-                &delivery(Some("Basic bWFpbGpldDpzM2NyZXQ="), None)
-            )),
-            200
-        );
-        assert_eq!(
-            status(authorize(
-                "s3cret",
-                &delivery(Some("Basic YW55b25lOnMzY3JldA=="), None)
-            )),
-            200
-        );
-        // `mailjet:wrong`
-        assert_eq!(
-            status(authorize(
-                "s3cret",
-                &delivery(Some("Basic bWFpbGpldDp3cm9uZw=="), None)
-            )),
-            401
-        );
-        assert_eq!(status(authorize("s3cret", &delivery(None, None))), 401);
-        assert_eq!(
-            status(authorize("s3cret", &delivery(None, Some("s3cret")))),
-            200
-        );
-        assert_eq!(
-            status(authorize("s3cret", &delivery(None, Some("s3cre")))),
-            403
-        );
+    fn the_secret_is_the_basic_auth_password_with_any_user_name() {
+        // `mailjet:s3cret`, `anyone:s3cret`, `mailjet:wrong` and `mailjet:s3cre`
+        for (authorization, status_code) in [
+            (Some("Basic bWFpbGpldDpzM2NyZXQ="), 200),
+            (Some("Basic YW55b25lOnMzY3JldA=="), 200),
+            (Some("Basic bWFpbGpldDp3cm9uZw=="), 401),
+            (Some("Basic bWFpbGpldDpzM2NyZQ=="), 401),
+            (Some("Bearer s3cret"), 401),
+            (None, 401),
+        ] {
+            assert_eq!(
+                status(authorize("s3cret", &delivery(authorization))),
+                status_code,
+                "{authorization:?}"
+            );
+        }
     }
 
     #[test]

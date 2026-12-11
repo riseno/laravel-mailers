@@ -2,6 +2,7 @@
 //! payload shapes are read: `data.message_id` and `data.meta` (2025 on), and
 //! `data.email.message.id` and `data.morph` (before).
 
+use laravel::axum::body::Body;
 use laravel::time::Timestamp;
 use serde_json::Value;
 
@@ -9,9 +10,13 @@ use super::webhook::{Delivery, rejected, secret, signed_sha256_hex, skip, text};
 use crate::events::{Activity, Kind};
 use crate::{MailersConfig, Service};
 
-pub(crate) fn receive(
+/// The largest delivery: one event, which is a few kilobytes.
+const MAX_BODY: usize = 1024 * 1024;
+
+pub(crate) async fn receive(
     config: &MailersConfig,
-    delivery: &Delivery,
+    delivery: Delivery,
+    body: Body,
 ) -> laravel::Result<Vec<Activity>> {
     let secret = secret(
         config.mailersend_webhook_secret.as_deref(),
@@ -21,6 +26,7 @@ pub(crate) fn receive(
     if delivery.head {
         return Ok(Vec::new());
     }
+    let delivery = delivery.read(body, MAX_BODY).await?;
     let signature = delivery.header("signature").unwrap_or_default();
     if !signed_sha256_hex(secret, &delivery.body, signature) {
         return Err(rejected(

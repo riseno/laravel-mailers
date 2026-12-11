@@ -51,9 +51,9 @@ Options that another transport doesn't read are ignored by it, as the framework'
 | `MAILJET_API_KEY` (or `MAILJET_APIKEY`), `MAILJET_SECRET_KEY` (or `MAILJET_APISECRET`) | The `mailjet` mailer's keys | none |
 | `MAILERSEND_API_KEY` | The `mailersend` mailer's token | none |
 | `MAILTRAP_API_KEY` | The `mailtrap` mailer's token | none |
-| `MAILTRAP_SANDBOX`, `MAILTRAP_INBOX_ID` | Send to this sandbox inbox instead; a sandbox without an inbox fails to send | `false`, none |
+| `MAILTRAP_SANDBOX`, `MAILTRAP_INBOX_ID` | Send to this sandbox inbox instead; a sandbox without an inbox, and an inbox without `MAILTRAP_SANDBOX`, fail to send; `MAILTRAP_SANDBOX=false` sends for real | `false`, none |
 | `MAILERS_WEBHOOK_PATH` | The webhook routes' prefix | `/laravel-mailers` |
-| `MAILERS_WEBHOOK_RETENTION_DAYS` | How long `mailers:prune` keeps processed events | `7` |
+| `MAILERS_WEBHOOK_RETENTION_DAYS` | How long `mailers:prune` keeps processed events, and the oldest event the webhooks take; keep it over 3 days, MailerSend's retries | `7` |
 | `MANDRILL_WEBHOOK_KEY` | The Mandrill webhook's key; without it the route answers 404 | none |
 | `MANDRILL_WEBHOOK_URL` | The URL Mandrill signs, when it isn't `APP_URL` and the route's path | `APP_URL` + path |
 | `MAILJET_WEBHOOK_SECRET` | The secret in the Mailjet webhook's URL | none |
@@ -85,7 +85,15 @@ MailerSend `https://api.mailersend.com` (`/v1/email`, bearer); Mailtrap
 | message ID returned | first sent recipient's `_id` | first `To`'s `MessageID` | `X-Message-Id` | first of `message_ids` |
 
 Inline images in an email without HTML go as attachments, as the framework's MIME does. URL
-attachments are downloaded first; none of the services fetches a URL.
+attachments are downloaded first, as none of the services fetches a URL, and count toward the
+email's 25 MiB with the others. A download goes to public addresses only: an IP address in the
+URL, and every address its host resolves to, must not be loopback, private, link-local (such as
+`169.254.169.254`), shared, reserved, documentation or multicast. It follows at most 5
+redirects, each to HTTPS and checked the same way, and doesn't use `HTTPS_PROXY`, which would
+resolve the host itself. Otherwise the send is refused; attach a file from your own network with
+`Attachment::from_storage`, `from_path` or `from_bytes`. A `Category` can't contain line breaks or other control
+characters, as some services put it in a header, and MailerSend's can't contain `:`, which its
+webhook would read back as a `tag`.
 
 A template supplies the body, so a message with one and `html`, `text` or `view` fails; Mailtrap's
 also supplies the subject. MailerSend takes at most 5 tags, the `Category` and the `tag`s together.
@@ -94,22 +102,26 @@ also supplies the subject. MailerSend takes at most 5 tags, the `Category` and t
 
 | When | Error | A queued email |
 | --- | --- | --- |
-| The mailer's key (or Mailtrap's sandbox inbox) isn't set | `Error::NotConfigured`: "the `mandrill` mailer can't send until MANDRILL_API_KEY is set" | retries |
+| The mailer's key isn't set, or Mailtrap's sandbox inbox, or `MAILTRAP_SANDBOX` while `MAILTRAP_INBOX_ID` is | `Error::NotConfigured`: "the `mandrill` mailer can't send until MANDRILL_API_KEY is set" | retries |
 | The service answers 429 or 5xx (Mandrill: 5xx with `GeneralError` or `ServiceUnavailable`) | the framework's `Rejection`, "Mandrill rejected the email with HTTP 503: .." | retries |
 | The service answers any other 4xx, or Mandrill a 5xx with another error `name` | `Rejection`, marked refused | fails |
 | Every recipient refused (Mandrill `rejected`/`invalid`, MailerSend `ALL_SUPPRESSED`) | the framework's `Refused`, naming each address and why | fails |
-| An option the service can't take: a template with a body, a Mailtrap template with a subject, two reply-to addresses for Mailjet, MailerSend or Mailtrap, over 5 MailerSend tags | `Refused`, saying what to change | fails |
+| An option the service can't take: a template with a body, a Mailtrap template with a subject, two reply-to addresses for Mailjet, MailerSend or Mailtrap, over 5 MailerSend tags, a `Category` with a line break (or a `:` for MailerSend), attachments over 25 MiB together, a Mailtrap sandbox whose endpoint is the sending API's, a URL attachment on an internal address | `Refused`, saying what to change | fails |
+| The response repeats the request's key or token, as an echoing proxy can | an error without the response, so the key stays out of it | retries a 5xx, 408, 409 or 429; fails otherwise |
 | The service can't be reached | the HTTP client's error, "couldn't send the email to Mailjet" | retries |
 
 ## The webhook route
 
-`HEAD`/`POST {MAILERS_WEBHOOK_PATH}/{service}/{token?}`, outside the `web` group (no session, no
-CSRF), body up to 32 MiB.
+`HEAD`/`POST {MAILERS_WEBHOOK_PATH}/{service}`, outside the `web` group (no session, no
+CSRF), body up to 32 MiB (MailerSend: 1 MiB, one event). The service, its secret and Mailjet's
+credentials are checked before the body is read. An event older than
+`MAILERS_WEBHOOK_RETENTION_DAYS` is logged and left out as a replay: no service's signature
+carries a time.
 
 | Service | Body | Check | ID stored |
 | --- | --- | --- | --- |
 | Mandrill | form field `mandrill_events`: JSON list, up to 1,000 | `X-Mandrill-Signature` = base64 HMAC-SHA1(key, URL + each field's name and value, sorted) | SHA-256 of the event without `msg`, with its message ID and recipient |
-| Mailjet | one JSON event, or a list ("group events") | basic auth password, any user name, or the `{token}` segment, compared in constant time | SHA-256 of the event |
+| Mailjet | one JSON event, or a list ("group events") | basic auth password, any user name, compared in constant time (never in the path, which is logged) | SHA-256 of the event |
 | MailerSend | one JSON event | `Signature` = hex HMAC-SHA256(secret, body) | `data.id` |
 | Mailtrap | `{"events": [..]}` or JSON lines | `Mailtrap-Signature` = hex HMAC-SHA256(secret, body) | `event_id` |
 
@@ -118,9 +130,9 @@ CSRF), body up to 32 MiB.
 | 200 `OK` | Stored and queued; also a repeat, an empty delivery, events that aren't one of the eight, and `HEAD` |
 | 400 | A body that isn't the service's |
 | 401 | Mailjet without the secret as its basic auth password (with `WWW-Authenticate`) |
-| 403 | A signature or URL secret that doesn't match |
+| 403 | A signature that doesn't match |
 | 404 | A service whose secret isn't set, or whose feature is off |
-| 413 | Over 32 MiB |
+| 413 | Over 32 MiB, or 1 MiB for MailerSend |
 | 500 | The events couldn't be stored or queued; the service sends them again |
 
 An event without a message ID or recipient is logged and left out rather than refusing the

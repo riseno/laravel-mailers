@@ -10,6 +10,7 @@ use laravel::config::Section;
     feature = "mailtrap"
 ))]
 use laravel::config::{Env, mail::MailerConfig};
+use laravel::time::{Timestamp, ToSpan};
 
 /// Where the webhooks are, the secrets that prove each service sent them, and how long their
 /// events are kept.
@@ -30,8 +31,10 @@ pub struct MailersConfig {
     /// The prefix of the webhook routes, which are `{webhook_path}/{service}`.
     #[env("MAILERS_WEBHOOK_PATH", default = "/laravel-mailers")]
     pub webhook_path: String,
-    /// How many days `mailers:prune` keeps processed webhook events for. Each event is stored to
-    /// recognize a retry, and every service stops retrying within two days.
+    /// How many days `mailers:prune` keeps processed webhook events for, and how old an event the
+    /// webhooks take. Each event is stored to recognize a retry, and every service stops retrying
+    /// within three days (MailerSend's limit), so keep it longer than that. An older event could
+    /// only be a captured delivery replayed after its events were pruned.
     #[env("MAILERS_WEBHOOK_RETENTION_DAYS", default = 7)]
     pub webhook_retention_days: u32,
     /// The key of the Mandrill webhook, from Settings → Webhooks.
@@ -43,8 +46,8 @@ pub struct MailersConfig {
     #[cfg(feature = "mandrill")]
     #[env("MANDRILL_WEBHOOK_URL")]
     pub mandrill_webhook_url: Option<String>,
-    /// The password in the Mailjet webhook's URL, `https://mailjet:{secret}@example.com/..`, or
-    /// the URL's last segment.
+    /// The basic auth password in the Mailjet webhook's URL, `https://mailjet:{secret}@example.com/..`:
+    /// a long random string, as anyone with it can post events.
     #[cfg(feature = "mailjet")]
     #[env("MAILJET_WEBHOOK_SECRET")]
     pub mailjet_webhook_secret: Option<String>,
@@ -56,6 +59,16 @@ pub struct MailersConfig {
     #[cfg(feature = "mailtrap")]
     #[env("MAILTRAP_WEBHOOK_SECRET")]
     pub mailtrap_webhook_secret: Option<String>,
+}
+
+impl MailersConfig {
+    /// The start of the retention: processed events received before it are pruned, and events
+    /// that happened before it are refused.
+    pub(crate) fn retained_since(&self) -> laravel::Result<Timestamp> {
+        Ok(laravel::now()
+            .checked_sub(i64::from(self.webhook_retention_days).days())?
+            .timestamp())
+    }
 }
 
 impl fmt::Debug for MailersConfig {
@@ -355,7 +368,8 @@ pub struct Mailtrap {
     pub key: String,
     /// Whether email goes to the sandbox inbox `inbox_id` instead of its recipients.
     pub sandbox: bool,
-    /// The sandbox inbox, the number in its URL.
+    /// The sandbox inbox, the number in its URL. With `sandbox` false, an inbox fails the send:
+    /// it means the sandbox was meant.
     pub inbox_id: Option<u64>,
     /// Another origin, such as `https://bulk.api.mailtrap.io` for the bulk stream. `None` is
     /// `https://send.api.mailtrap.io`, or `https://sandbox.api.mailtrap.io` for the sandbox.
@@ -379,8 +393,9 @@ impl Mailtrap {
     }
 
     /// A mailer with the token in `MAILTRAP_API_KEY`, sending to the sandbox inbox
-    /// `MAILTRAP_INBOX_ID` when `MAILTRAP_SANDBOX` is true. A sandbox without an inbox fails to
-    /// send rather than send for real.
+    /// `MAILTRAP_INBOX_ID` when `MAILTRAP_SANDBOX` is true. A sandbox without an inbox, and an
+    /// inbox without `MAILTRAP_SANDBOX`, fail to send rather than send for real;
+    /// `MAILTRAP_SANDBOX=false` sends for real whatever the inbox.
     ///
     /// ```
     /// use laravel::config::Env;
@@ -390,9 +405,13 @@ impl Mailtrap {
     /// assert!(mailtrap.sandbox && mailtrap.inbox_id == Some(42));
     /// ```
     pub fn from_env(env: &Env) -> Self {
+        let sandbox = env.get("MAILTRAP_SANDBOX");
         Self {
-            sandbox: env.get("MAILTRAP_SANDBOX").unwrap_or(false),
-            inbox_id: env.get("MAILTRAP_INBOX_ID"),
+            sandbox: sandbox.unwrap_or(false),
+            // An inbox with `sandbox` false fails the send, unless the switch says false.
+            inbox_id: env
+                .get("MAILTRAP_INBOX_ID")
+                .filter(|_| sandbox != Some(false)),
             ..Self::new(any(env, &["MAILTRAP_API_KEY"]))
         }
     }
@@ -487,5 +506,20 @@ mod tests {
         for n in 1..=8 {
             assert!(!debug.contains(&format!("secret-{n}")), "{debug}");
         }
+    }
+
+    /// A typo in the sandbox switch can't send staging's email for real: the framework refuses
+    /// to start with a variable that doesn't parse.
+    #[cfg(feature = "mailtrap")]
+    #[test]
+    fn a_sandbox_switch_that_isnt_a_boolean_stops_the_application() {
+        for (value, sandbox) in [("true", true), ("1", true), ("yes", true), ("off", false)] {
+            let env = Env::from_iter([("MAILTRAP_SANDBOX", value)]);
+            assert_eq!(Mailtrap::from_env(&env).sandbox, sandbox, "{value}");
+            assert!(env.validate().is_ok());
+        }
+        let env = Env::from_iter([("MAILTRAP_SANDBOX", "ture")]);
+        let _ = Mailtrap::from_env(&env);
+        assert!(env.validate().is_err());
     }
 }

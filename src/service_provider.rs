@@ -110,11 +110,7 @@ impl ServiceProvider for MailersServiceProvider {
                 .prefix(&path)
                 .middleware(LimitBody::bytes(MAX_BODY))
                 .group(|route| {
-                    route.on(
-                        &[Method::HEAD, Method::POST],
-                        "/{service}/{token?}",
-                        webhook,
-                    );
+                    route.on(&[Method::HEAD, Method::POST], "/{service}", webhook);
                 });
         });
         app.commands().add::<Prune>();

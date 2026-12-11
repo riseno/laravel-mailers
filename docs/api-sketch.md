@@ -109,7 +109,7 @@ group. A service's route answers 404 until its secret is set:
 | Service | Secret | Check |
 | --- | --- | --- |
 | Mandrill | `MANDRILL_WEBHOOK_KEY` | `X-Mandrill-Signature`: base64 HMAC-SHA1 of the webhook URL and the sorted form fields; the URL is `MANDRILL_WEBHOOK_URL`, else `APP_URL` and the route's path. `HEAD` answers 200, as Mandrill checks the URL with it |
-| Mailjet | `MAILJET_WEBHOOK_SECRET` | the basic auth password (`https://mailjet:SECRET@example.com/laravel-mailers/mailjet`), or the URL's last segment (`/laravel-mailers/mailjet/SECRET`) |
+| Mailjet | `MAILJET_WEBHOOK_SECRET` | the basic auth password (`https://mailjet:SECRET@example.com/laravel-mailers/mailjet`) |
 | MailerSend | `MAILERSEND_WEBHOOK_SECRET` | `Signature`: hex HMAC-SHA256 of the body |
 | Mailtrap | `MAILTRAP_WEBHOOK_SECRET` | `Mailtrap-Signature`: hex HMAC-SHA256 of the body |
 

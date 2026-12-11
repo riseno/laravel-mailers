@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Category, Tracking, address, addresses, files, one_reply_to, refused, rejection,
-    template_only,
+    CLIENT, Tracking, address, addresses, category, files, one_reply_to, refused, rejection,
+    screened, template_only,
 };
 use crate::MailerSend;
 
@@ -136,6 +136,7 @@ impl Transport for MailerSendTransport {
             .send()
             .await
             .map_err(|error| super::unreachable("MailerSend", error))?;
+        let response = screened("MailerSend", response, &[&self.settings.key])?;
         let result = response.json::<Value>().unwrap_or_default();
         if !response.successful() {
             // `{"message": "The given data was invalid.", "errors": {"from.email": ["..."]}}`
@@ -225,12 +226,17 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     }
 
     // MailerSend keeps tags but no metadata, so Laravel's tags go as `name:value` tags, which
-    // the webhook reads back as metadata.
-    let mut tags: Vec<String> = email
-        .option::<Category>()?
+    // the webhook reads back as metadata. A category with a `:` would come back as metadata too.
+    let mut tags: Vec<String> = category(email)?
         .map(|category| category.name().to_owned())
         .into_iter()
         .collect();
+    if tags.first().is_some_and(|category| category.contains(':')) {
+        return Err(refused(format!(
+            "a MailerSend category can't contain `:`, which its webhook reads as a `tag`'s name and value: rename `{}`",
+            tags[0]
+        )));
+    }
     tags.extend(
         email
             .tags()

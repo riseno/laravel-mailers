@@ -10,13 +10,15 @@
 //!     .with(mailjet::Template::new(4_321_987).variable("first_name", "Ada"));
 //! ```
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use laravel::mail::{Email, SentMessage, Transport, TransportOption};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Category, Tracking, files, headers, metadata, one_reply_to, refused, rejection,
-    template_only,
+    CLIENT, Tracking, category, files, headers, metadata, one_reply_to, refused, rejection,
+    screened, template_only,
 };
 use crate::Mailjet;
 
@@ -100,6 +102,8 @@ impl Transport for MailjetTransport {
             .send()
             .await
             .map_err(|error| super::unreachable("Mailjet", error))?;
+        let basic = STANDARD.encode(format!("{}:{}", self.settings.key, self.settings.secret));
+        let response = screened("Mailjet", response, &[&self.settings.secret, &basic])?;
         let result = response.json::<Value>().unwrap_or_default();
         let sent = &result["Messages"][0];
         if !response.successful() {
@@ -166,7 +170,7 @@ async fn message(email: &Email) -> laravel::Result<Value> {
     if !headers.is_empty() {
         fields.insert("Headers".into(), headers.into());
     }
-    if let Some(category) = email.option::<Category>()? {
+    if let Some(category) = category(email)? {
         fields.insert("CustomCampaign".into(), category.name().into());
     }
     // Mailjet keeps one string with the email and sends it back as each event's `Payload`.

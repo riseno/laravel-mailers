@@ -1,18 +1,20 @@
 //! Mailtrap's webhook: `{"events": [..]}`, or one JSON event per line (`application/jsonl`),
 //! signed in `Mailtrap-Signature`.
 
+use laravel::axum::body::Body;
 use laravel::time::Timestamp;
 use serde_json::Value;
 
 use super::webhook::{
-    Delivery, malformed, rejected, secret, signed_sha256_hex, skip, strings, text,
+    Delivery, MAX_BODY, malformed, rejected, secret, signed_sha256_hex, skip, strings, text,
 };
 use crate::events::{Activity, Kind};
 use crate::{MailersConfig, Service};
 
-pub(crate) fn receive(
+pub(crate) async fn receive(
     config: &MailersConfig,
-    delivery: &Delivery,
+    delivery: Delivery,
+    body: Body,
 ) -> laravel::Result<Vec<Activity>> {
     let secret = secret(
         config.mailtrap_webhook_secret.as_deref(),
@@ -22,6 +24,7 @@ pub(crate) fn receive(
     if delivery.head {
         return Ok(Vec::new());
     }
+    let delivery = delivery.read(body, MAX_BODY).await?;
     let signature = delivery.header("mailtrap-signature").unwrap_or_default();
     if !signed_sha256_hex(secret, &delivery.body, signature) {
         return Err(rejected(
@@ -30,7 +33,7 @@ pub(crate) fn receive(
         ));
     }
 
-    Ok(events(delivery)?.iter().filter_map(activity).collect())
+    Ok(events(&delivery)?.iter().filter_map(activity).collect())
 }
 
 fn events(delivery: &Delivery) -> laravel::Result<Vec<Value>> {
@@ -98,7 +101,6 @@ mod tests {
         Delivery {
             head: false,
             headers: HeaderMap::new(),
-            token: None,
             body: body.to_owned().into(),
         }
     }

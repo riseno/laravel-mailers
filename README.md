@@ -165,11 +165,12 @@ use laravel_mailers::mailjet::Template;
 let message = Message::new().with(Template::new(4_321_987).variable("first_name", "Ada"));
 ```
 
-**Receive its webhooks.** Mailjet signs nothing, so its URL carries a secret of yours. In Account
-settings → Event notifications, set each event's URL to
-`https://mailjet:SECRET@your-app.example/laravel-mailers/mailjet` (any user name), or
-`https://your-app.example/laravel-mailers/mailjet/SECRET` where basic auth can't be used, and turn
-on "group events":
+**Receive its webhooks.** Mailjet signs nothing, so its URL carries a secret of yours as the basic
+auth password, which Mailjet sends in a header that isn't logged. In Account settings → Event
+notifications, set each event's URL to
+`https://mailjet:SECRET@your-app.example/laravel-mailers/mailjet` (any user name) and turn on
+"group events". Anyone with the secret can post events, so make it long and random, such as
+`openssl rand -hex 32`:
 
 ```ini
 MAILJET_WEBHOOK_SECRET=SECRET
@@ -240,7 +241,8 @@ mail::mailer("mailtrap").to("ada@example.com").send(Message::new().subject("Hi")
 ```
 
 **Send to a testing inbox.** On staging, send into a Mailtrap sandbox instead; its ID is the
-number in the inbox's URL. A sandbox without an inbox fails rather than send for real:
+number in the inbox's URL. A sandbox without an inbox, and an inbox without
+`MAILTRAP_SANDBOX=true`, fail rather than send for real (`MAILTRAP_SANDBOX=false` sends for real):
 
 ```ini
 MAILTRAP_SANDBOX=true
@@ -324,7 +326,12 @@ A queued email retries after a rate limit (429) or an outage (5xx) and fails at 
 Mandrill answers most errors with 500, so its error `name` decides: `GeneralError` and
 `ServiceUnavailable` retry. An email whose every recipient the service refused, and a message a
 service can't take (two reply-to addresses for Mailjet, a template with a body), fail without a
-retry, with what to change. Keys never appear in an error, a log line or `Debug`.
+retry, with what to change. So does a URL attachment on an internal address: the transports
+download URL attachments from public addresses only, so a URL a user gives can't reach your own
+network; attach those files with `Attachment::from_storage`, `from_path` or `from_bytes`.
+
+Keys never appear in an error, a log line or `Debug`, even when a proxy answers with the request
+repeated: its body is then left out of the error.
 
 ## Run on many servers
 
@@ -332,7 +339,9 @@ Each webhook event is stored once under its ID (Mandrill and Mailjet send none, 
 event stands in), and the queued `ProcessWebhook` marks each processed in the transaction that
 dispatches its Laravel event. A retried delivery, two servers that receive it at once, and two
 workers all dispatch it once. `mailers:prune` runs daily on one server and deletes processed
-events after `MAILERS_WEBHOOK_RETENTION_DAYS` (7), longer than any service retries.
+events after `MAILERS_WEBHOOK_RETENTION_DAYS` (7), longer than any service retries (MailerSend,
+the longest, for about three days). An event older than that is left out: no service signs a
+time, so it could only be a captured delivery replayed after its events were pruned.
 
 ## Test your application
 
