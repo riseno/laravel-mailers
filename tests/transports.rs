@@ -1,0 +1,613 @@
+//! Each transport's request, built from the service's documented request examples, its message
+//! ID, and its errors: which a queued email retries and which it stops at. The HTTP client's
+//! fake answers with the service's documented responses.
+
+#![cfg(any(
+    feature = "mandrill",
+    feature = "mailjet",
+    feature = "mailersend",
+    feature = "mailtrap"
+))]
+
+mod common;
+
+use laravel::http::client;
+use laravel::mail::{self, Attachment, Message, SentMessage};
+use laravel_mailers::{Category, Tracking};
+use laravel_queue::queue::delivery::refused;
+use serde_json::{Value, json};
+
+/// A message with every field a transport maps.
+fn full_message() -> Message {
+    Message::new()
+        .from(("shop@example.com", "Acme Shop"))
+        .reply_to(("support@example.com", "Support"))
+        .subject("Your order shipped")
+        .html(r#"<p>Order 1042 is on its way.</p><img src="cid:logo">"#)
+        .text("Order 1042 is on its way.")
+        .attach(Attachment::from_bytes(b"%PDF-1.4".to_vec(), "invoice.pdf"))
+        .embed(
+            "logo",
+            Attachment::from_bytes(b"\x89PNG".to_vec(), "logo.png"),
+        )
+        .header("X-Order", "1042")
+        .tag("order_id", "1042")
+        .with(Category::new("shipping"))
+        .with(Tracking::new().opens(false).clicks(true))
+}
+
+/// Sends `message` through `mailer` to Ada, cc Charles, bcc the audit address, with the service
+/// answering `response`; returns what the send returned and the one request it made.
+async fn send(
+    mailer: &str,
+    message: Message,
+    response: client::FakeResponse,
+) -> (laravel::Result<SentMessage>, Option<client::Request>) {
+    let http = client::fake().with("*", response).prevent_stray_requests();
+    let sent = mail::mailer(mailer)
+        .to(("ada@example.com", "Ada Lovelace"))
+        .cc("charles@example.com")
+        .bcc("audit@example.com")
+        .send(message)
+        .await;
+    let mut requests = http.sent();
+    assert!(requests.len() <= 1, "one request at most");
+
+    (sent, requests.pop())
+}
+
+fn body(request: &Option<client::Request>) -> Value {
+    request
+        .as_ref()
+        .expect("the transport sent a request")
+        .json()
+        .expect("a JSON body")
+}
+
+/// The error, which must say `says` and never show a key.
+fn failure(sent: laravel::Result<SentMessage>, says: &str) -> laravel::Error {
+    let error = sent.expect_err("the send fails");
+    let message = format!("{error:#}");
+    assert!(message.contains(says), "{message}");
+    for key in [
+        "md-test-key",
+        "mj-test-secret",
+        "mlsn.test-key",
+        "mt-test-key",
+    ] {
+        assert!(!message.contains(key), "{message}");
+    }
+    error
+}
+
+#[cfg(feature = "mandrill")]
+mod mandrill {
+    use laravel::time::Timestamp;
+    use laravel_mailers::mandrill::{SendAt, Template};
+
+    use super::*;
+
+    fn accepted() -> client::FakeResponse {
+        // messages/send's documented response.
+        client::response().json(json!([
+            { "email": "ada@example.com", "status": "sent", "_id": "abc123abc123abc123abc123abc123", "reject_reason": null },
+            { "email": "charles@example.com", "status": "sent", "_id": "def456def456def456def456def456", "reject_reason": null },
+        ]))
+    }
+
+    #[tokio::test]
+    async fn a_message_becomes_the_documented_request() {
+        common::app(&[])
+            .scope(async || {
+                let (sent, request) = send("mandrill", full_message(), accepted()).await;
+
+                assert_eq!(sent.unwrap().id(), Some("abc123abc123abc123abc123abc123"));
+                let request = request.unwrap();
+                assert_eq!(request.url(), "https://mandrillapp.com/api/1.0/messages/send.json");
+                assert_eq!(
+                    request.json::<Value>().unwrap(),
+                    json!({
+                        "key": "md-test-key",
+                        "message": {
+                            "from_email": "shop@example.com",
+                            "from_name": "Acme Shop",
+                            "to": [
+                                { "email": "ada@example.com", "name": "Ada Lovelace", "type": "to" },
+                                { "email": "charles@example.com", "type": "cc" },
+                                { "email": "audit@example.com", "type": "bcc" },
+                            ],
+                            "subject": "Your order shipped",
+                            "html": r#"<p>Order 1042 is on its way.</p><img src="cid:logo">"#,
+                            "text": "Order 1042 is on its way.",
+                            "preserve_recipients": true,
+                            "headers": { "X-Order": "1042", "Reply-To": "Support <support@example.com>" },
+                            "tags": ["shipping"],
+                            "metadata": { "order_id": "1042" },
+                            "track_opens": false,
+                            "track_clicks": true,
+                            "attachments": [{ "type": "application/pdf", "name": "invoice.pdf", "content": "JVBERi0xLjQ=" }],
+                            "images": [{ "type": "image/png", "name": "logo", "content": "iVBORw==" }],
+                        },
+                    })
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_template_and_a_send_time_go_to_send_template() {
+        common::app(&[])
+            .scope(async || {
+                let message = Message::new()
+                    .with(Template::new("order-shipped").variable("first_name", "Ada").variable("items", 3))
+                    .with(SendAt::new(Timestamp::from_second(1_798_761_600).unwrap()));
+                let (sent, request) = send("mandrill", message, accepted()).await;
+
+                sent.unwrap();
+                assert!(request.as_ref().unwrap().url().ends_with("/messages/send-template.json"));
+                let body = body(&request);
+                assert_eq!(body["template_name"], "order-shipped");
+                assert_eq!(body["template_content"], json!([]));
+                assert_eq!(
+                    body["message"]["global_merge_vars"],
+                    json!([{ "name": "first_name", "content": "Ada" }, { "name": "items", "content": 3 }])
+                );
+                assert_eq!(body["send_at"], "2027-01-01 00:00:00");
+                assert_eq!(body["message"]["from_email"], "orders@example.com");
+                assert_eq!(body["message"]["from_name"], "Acme");
+
+                let both = Message::new().text("Hi").with(Template::new("order-shipped"));
+                let (sent, request) = send("mandrill", both, accepted()).await;
+                assert!(refused(&failure(sent, "can't set `html`, `text` or `view`")));
+                assert!(request.is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn errors_retry_only_when_mandrill_may_take_the_email_later() {
+        common::app(&[])
+            .scope(async || {
+                let error = |status: u16, name: &str, message: &str| {
+                    client::response()
+                        .status(status)
+                        .json(json!({ "status": "error", "code": -1, "name": name, "message": message }))
+                };
+
+                // Mandrill answers most errors with 500 and says which in `name`.
+                let (sent, _) = send("mandrill", full_message(), error(500, "Invalid_Key", "Invalid API key")).await;
+                assert!(refused(&failure(sent, "Mandrill rejected the email with HTTP 500: Invalid API key")));
+                let (sent, _) = send("mandrill", full_message(), error(500, "ValidationError", "You must specify a key value")).await;
+                assert!(refused(&failure(sent, "You must specify a key value")));
+                let (sent, _) = send("mandrill", full_message(), error(500, "GeneralError", "An unexpected error occurred")).await;
+                assert!(!refused(&failure(sent, "An unexpected error occurred")));
+                let (sent, _) = send("mandrill", full_message(), error(503, "ServiceUnavailable", "Down for maintenance")).await;
+                assert!(!refused(&failure(sent, "Down for maintenance")));
+                let (sent, _) = send("mandrill", full_message(), client::response().status(429).body("Too many requests")).await;
+                assert!(!refused(&failure(sent, "HTTP 429")));
+                let (sent, _) = send("mandrill", full_message(), error(401, "Invalid_Key", "Invalid API key")).await;
+                assert!(refused(&failure(sent, "HTTP 401")));
+
+                let rejected = client::response().json(json!([
+                    { "email": "ada@example.com", "status": "rejected", "_id": "abc", "reject_reason": "hard-bounce" },
+                    { "email": "charles@example.com", "status": "invalid", "_id": "def", "reject_reason": null },
+                ]));
+                let (sent, _) = send("mandrill", full_message(), rejected).await;
+                assert!(refused(&failure(sent, "ada@example.com (hard-bounce), charles@example.com (invalid)")));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_mailer_without_a_key_says_what_to_set() {
+        common::app(&[("MANDRILL_API_KEY", "")])
+            .scope(async || {
+                let (sent, request) = send("mandrill", full_message(), accepted()).await;
+
+                let _ = failure(
+                    sent,
+                    "the `mandrill` mailer can't send until MANDRILL_API_KEY is set",
+                );
+                assert!(request.is_none());
+            })
+            .await;
+    }
+}
+
+#[cfg(feature = "mailjet")]
+mod mailjet {
+    use laravel_mailers::mailjet::Template;
+
+    use super::*;
+
+    fn accepted() -> client::FakeResponse {
+        // The Send API v3.1's documented response.
+        client::response().json(json!({
+            "Messages": [{
+                "Status": "success",
+                "To": [{
+                    "Email": "ada@example.com",
+                    "MessageUUID": "123",
+                    "MessageID": 20_547_681_647_433_001_u64,
+                    "MessageHref": "https://api.mailjet.com/v3/message/20547681647433001",
+                }],
+            }],
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_message_becomes_the_documented_request() {
+        common::app(&[])
+            .scope(async || {
+                let (sent, request) = send("mailjet", full_message(), accepted()).await;
+
+                assert_eq!(sent.unwrap().id(), Some("20547681647433001"));
+                let request = request.unwrap();
+                assert_eq!(request.url(), "https://api.mailjet.com/v3.1/send");
+                // `mj-test-key:mj-test-secret`
+                assert_eq!(request.header("authorization"), Some("Basic bWotdGVzdC1rZXk6bWotdGVzdC1zZWNyZXQ="));
+                assert_eq!(
+                    request.json::<Value>().unwrap(),
+                    json!({
+                        "Messages": [{
+                            "From": { "Email": "shop@example.com", "Name": "Acme Shop" },
+                            "To": [{ "Email": "ada@example.com", "Name": "Ada Lovelace" }],
+                            "Cc": [{ "Email": "charles@example.com" }],
+                            "Bcc": [{ "Email": "audit@example.com" }],
+                            "ReplyTo": { "Email": "support@example.com", "Name": "Support" },
+                            "Subject": "Your order shipped",
+                            "TextPart": "Order 1042 is on its way.",
+                            "HTMLPart": r#"<p>Order 1042 is on its way.</p><img src="cid:logo">"#,
+                            "Headers": { "X-Order": "1042" },
+                            "CustomCampaign": "shipping",
+                            "EventPayload": r#"{"order_id":"1042"}"#,
+                            "TrackOpens": "disabled",
+                            "TrackClicks": "enabled",
+                            "Attachments": [{ "ContentType": "application/pdf", "Filename": "invoice.pdf", "Base64Content": "JVBERi0xLjQ=" }],
+                            "InlinedAttachments": [{ "ContentType": "image/png", "Filename": "logo.png", "ContentID": "logo", "Base64Content": "iVBORw==" }],
+                        }],
+                    })
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_template_turns_on_the_template_language() {
+        common::app(&[])
+            .scope(async || {
+                let message = Message::new()
+                    .subject("Welcome")
+                    .with(Template::new(4_321_987).variable("first_name", "Ada"));
+                let (sent, request) = send("mailjet", message, accepted()).await;
+
+                sent.unwrap();
+                let message = &body(&request)["Messages"][0];
+                assert_eq!(message["TemplateID"], 4_321_987);
+                assert_eq!(message["TemplateLanguage"], true);
+                assert_eq!(message["Variables"], json!({ "first_name": "Ada" }));
+                assert_eq!(message["Subject"], "Welcome");
+                assert!(message.get("HTMLPart").is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn errors_carry_mailjets_message_and_retry_only_outages() {
+        common::app(&[])
+            .scope(async || {
+                let unauthorized = client::response().status(401).json(json!({
+                    "ErrorIdentifier": "f987008f-251a-4dff-8ffc-40f1583ad7bc",
+                    "StatusCode": 401,
+                    "ErrorMessage": "API key authentication/authorization failure. You may be unauthorized to access the API or your API key may be expired. Visit API keys management section to check your keys.",
+                }));
+                let (sent, _) = send("mailjet", full_message(), unauthorized).await;
+                assert!(refused(&failure(sent, "Mailjet rejected the email with HTTP 401: API key authentication")));
+
+                let invalid = client::response().status(400).json(json!({
+                    "Messages": [{
+                        "Status": "error",
+                        "Errors": [{
+                            "ErrorIdentifier": "88b5ca9f-5f1f-42e7-a45e-9ecbad0c285e",
+                            "ErrorCode": "send-0003",
+                            "StatusCode": 400,
+                            "ErrorMessage": "At least \"HTMLPart\", \"TextPart\" or \"TemplateID\" must be provided.",
+                            "ErrorRelatedTo": ["HTMLPart", "TextPart"],
+                        }],
+                    }],
+                }));
+                let (sent, _) = send("mailjet", full_message(), invalid).await;
+                assert!(refused(&failure(sent, "must be provided")));
+
+                let (sent, _) = send("mailjet", full_message(), client::response().status(503).body("Service Unavailable")).await;
+                assert!(!refused(&failure(sent, "HTTP 503")));
+                let (sent, _) = send("mailjet", full_message(), client::response().status(429).body("")).await;
+                assert!(!refused(&failure(sent, "HTTP 429")));
+
+                let two = full_message().reply_to("billing@example.com");
+                let (sent, request) = send("mailjet", two, accepted()).await;
+                assert!(refused(&failure(sent, "Mailjet takes one reply-to address, and the email has 2")));
+                assert!(request.is_none());
+            })
+            .await;
+    }
+}
+
+#[cfg(feature = "mailersend")]
+mod mailersend {
+    use laravel::time::Timestamp;
+    use laravel_mailers::mailersend::{SendAt, Template};
+
+    use super::*;
+
+    fn accepted() -> client::FakeResponse {
+        // `POST /v1/email`'s documented "Sending queued" response.
+        client::response()
+            .status(202)
+            .header("x-message-id", "5e42957d51f1d94a1070a733")
+    }
+
+    #[tokio::test]
+    async fn a_message_becomes_the_documented_request() {
+        common::app(&[])
+            .scope(async || {
+                let (sent, request) = send("mailersend", full_message(), accepted()).await;
+
+                assert_eq!(sent.unwrap().id(), Some("5e42957d51f1d94a1070a733"));
+                let request = request.unwrap();
+                assert_eq!(request.url(), "https://api.mailersend.com/v1/email");
+                assert_eq!(request.header("authorization"), Some("Bearer mlsn.test-key"));
+                assert_eq!(
+                    request.json::<Value>().unwrap(),
+                    json!({
+                        "from": { "email": "shop@example.com", "name": "Acme Shop" },
+                        "to": [{ "email": "ada@example.com", "name": "Ada Lovelace" }],
+                        "cc": [{ "email": "charles@example.com" }],
+                        "bcc": [{ "email": "audit@example.com" }],
+                        "reply_to": { "email": "support@example.com", "name": "Support" },
+                        "subject": "Your order shipped",
+                        "text": "Order 1042 is on its way.",
+                        "html": r#"<p>Order 1042 is on its way.</p><img src="cid:logo">"#,
+                        "headers": [{ "name": "X-Order", "value": "1042" }],
+                        "tags": ["shipping", "order_id:1042"],
+                        "settings": { "track_opens": false, "track_clicks": true },
+                        "attachments": [
+                            { "content": "JVBERi0xLjQ=", "filename": "invoice.pdf" },
+                            { "content": "iVBORw==", "filename": "logo.png", "disposition": "inline", "id": "logo" },
+                        ],
+                    })
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_template_personalizes_for_each_recipient_and_a_send_time_is_unix_seconds() {
+        common::app(&[])
+            .scope(async || {
+                let message = Message::new()
+                    .with(Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada"))
+                    .with(SendAt::new(Timestamp::from_second(1_798_761_600).unwrap()))
+                    .with(Tracking::new());
+                let (sent, request) = send("mailersend", message, accepted()).await;
+
+                sent.unwrap();
+                let body = body(&request);
+                assert_eq!(body["template_id"], "z86org8kz1zl4j7w");
+                assert_eq!(
+                    body["personalization"],
+                    json!([{ "email": "ada@example.com", "data": { "first_name": "Ada" } }])
+                );
+                assert_eq!(body["send_at"], 1_798_761_600);
+                assert!(body.get("subject").is_none());
+                assert!(
+                    body.get("settings").is_none(),
+                    "tracking left to the domain sends no settings"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn errors_carry_the_fields_mailersend_names() {
+        common::app(&[])
+            .scope(async || {
+                let invalid = client::response().status(422).json(json!({
+                    "message": "The given data was invalid.",
+                    "errors": { "from.email": ["The from.email domain must be verified in your account to send emails. #MS42207"] },
+                }));
+                let (sent, _) = send("mailersend", full_message(), invalid).await;
+                assert!(refused(&failure(
+                    sent,
+                    "MailerSend rejected the email with HTTP 422: The given data was invalid. from.email: The from.email domain must be verified"
+                )));
+                let (sent, _) = send("mailersend", full_message(), client::response().status(429).json(json!({ "message": "Too Many Attempts." }))).await;
+                assert!(!refused(&failure(sent, "Too Many Attempts.")));
+
+                let suppressed = client::response().status(202).json(json!({
+                    "message": "There are some warnings for your request.",
+                    "warnings": [{
+                        "type": "ALL_SUPPRESSED",
+                        "message": "All of the recipients provided have been suppressed.",
+                        "recipients": [{ "email": "ada@example.com", "name": "Ada Lovelace", "reasons": ["blocklisted"] }],
+                    }],
+                }));
+                let (sent, _) = send("mailersend", full_message(), suppressed).await;
+                assert!(refused(&failure(sent, "MailerSend suppressed every recipient (ada@example.com: blocklisted)")));
+
+                let tagged = (1..=5).fold(full_message(), |message, i| message.tag(format!("t{i}"), "x"));
+                let (sent, request) = send("mailersend", tagged, accepted()).await;
+                assert!(refused(&failure(sent, "MailerSend takes at most 5 tags, and the email has 7")));
+                assert!(request.is_none());
+            })
+            .await;
+    }
+}
+
+#[cfg(feature = "mailtrap")]
+mod mailtrap {
+    use laravel_mailers::mailtrap::Template;
+
+    use super::*;
+
+    fn accepted() -> client::FakeResponse {
+        // `POST /api/send`'s documented response.
+        client::response().json(
+            json!({ "success": true, "message_ids": ["0c7fd939-02cf-11ed-88c2-0a58a9feac02"] }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_message_becomes_the_documented_request() {
+        common::app(&[])
+            .scope(async || {
+                let (sent, request) = send("mailtrap", full_message(), accepted()).await;
+
+                assert_eq!(sent.unwrap().id(), Some("0c7fd939-02cf-11ed-88c2-0a58a9feac02"));
+                let request = request.unwrap();
+                assert_eq!(request.url(), "https://send.api.mailtrap.io/api/send");
+                assert_eq!(request.header("authorization"), Some("Bearer mt-test-key"));
+                assert_eq!(
+                    request.json::<Value>().unwrap(),
+                    json!({
+                        "from": { "email": "shop@example.com", "name": "Acme Shop" },
+                        "to": [{ "email": "ada@example.com", "name": "Ada Lovelace" }],
+                        "cc": [{ "email": "charles@example.com" }],
+                        "bcc": [{ "email": "audit@example.com" }],
+                        "reply_to": { "email": "support@example.com", "name": "Support" },
+                        "subject": "Your order shipped",
+                        "text": "Order 1042 is on its way.",
+                        "html": r#"<p>Order 1042 is on its way.</p><img src="cid:logo">"#,
+                        "headers": { "X-Order": "1042" },
+                        "custom_variables": { "order_id": "1042" },
+                        "category": "shipping",
+                        "attachments": [
+                            { "content": "JVBERi0xLjQ=", "filename": "invoice.pdf", "type": "application/pdf", "disposition": "attachment" },
+                            { "content": "iVBORw==", "filename": "logo.png", "type": "image/png", "disposition": "inline", "content_id": "logo" },
+                        ],
+                    })
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_sandbox_sends_to_the_inbox_and_needs_one() {
+        common::app(&[
+            ("MAILTRAP_SANDBOX", "true"),
+            ("MAILTRAP_INBOX_ID", "2345678"),
+        ])
+        .scope(async || {
+            let (sent, request) = send("mailtrap", full_message(), accepted()).await;
+
+            sent.unwrap();
+            assert_eq!(
+                request.unwrap().url(),
+                "https://sandbox.api.mailtrap.io/api/send/2345678"
+            );
+        })
+        .await;
+        common::app(&[("MAILTRAP_SANDBOX", "true")])
+            .scope(async || {
+                let (sent, request) = send("mailtrap", full_message(), accepted()).await;
+
+                let _ = failure(
+                    sent,
+                    "the `mailtrap` mailer can't send until MAILTRAP_INBOX_ID is set",
+                );
+                assert!(
+                    request.is_none(),
+                    "a sandbox without an inbox never sends for real"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_template_supplies_the_subject_and_body() {
+        common::app(&[])
+            .scope(async || {
+                let template = Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96")
+                    .variable("user_name", "Jane Doe");
+                let (sent, request) = send(
+                    "mailtrap",
+                    Message::new()
+                        .with(template.clone())
+                        .with(Category::new("welcome")),
+                    accepted(),
+                )
+                .await;
+
+                sent.unwrap();
+                let body = body(&request);
+                assert_eq!(
+                    body["template_uuid"],
+                    "b81aabcd-1a1e-41cf-91b6-eca0254b3d96"
+                );
+                assert_eq!(
+                    body["template_variables"],
+                    json!({ "user_name": "Jane Doe" })
+                );
+                assert_eq!(body["category"], "welcome");
+                assert!(body.get("subject").is_none());
+
+                let (sent, _) = send(
+                    "mailtrap",
+                    Message::new().subject("Hi").with(template),
+                    accepted(),
+                )
+                .await;
+                assert!(refused(&failure(sent, "can't set `subject`")));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn errors_carry_mailtraps_message_and_retry_only_outages() {
+        common::app(&[])
+            .scope(async || {
+                let unauthorized = client::response().status(401).json(json!({ "success": false, "errors": ["Unauthorized"] }));
+                let (sent, _) = send("mailtrap", full_message(), unauthorized).await;
+                assert!(refused(&failure(sent, "Mailtrap rejected the email with HTTP 401: Unauthorized")));
+                let invalid = client::response().status(400).json(json!({ "success": false, "errors": ["'from' address domain is not verified", "'subject' is required"] }));
+                let (sent, _) = send("mailtrap", full_message(), invalid).await;
+                assert!(refused(&failure(sent, "'from' address domain is not verified; 'subject' is required")));
+                let (sent, _) = send("mailtrap", full_message(), client::response().status(500).body("")).await;
+                assert!(!refused(&failure(sent, "HTTP 500")));
+            })
+            .await;
+    }
+}
+
+/// An application's own test, as the README shows: the framework's mail fake records the email
+/// before any transport, with the options on it.
+#[cfg(feature = "mandrill")]
+#[tokio::test]
+async fn an_applications_tests_use_the_frameworks_mail_fake() {
+    common::app(&[("MAIL_MAILER", "mandrill")])
+        .scope(async || {
+            let mail = mail::fake();
+            let http = client::fake();
+
+            mail::to("ada@example.com")
+                .send(
+                    Message::new()
+                        .subject("Welcome")
+                        .with(laravel_mailers::mandrill::Template::new("welcome"))
+                        .with(Category::new("onboarding")),
+                )
+                .await
+                .unwrap();
+
+            mail.assert_sent_where::<Message>(|sent| {
+                sent.has_to("ada@example.com")
+                    && sent
+                        .option::<laravel_mailers::mandrill::Template>()
+                        .unwrap()
+                        == Some(laravel_mailers::mandrill::Template::new("welcome"))
+                    && sent.option::<Category>().unwrap() == Some(Category::new("onboarding"))
+            });
+            http.assert_nothing_sent();
+        })
+        .await;
+}

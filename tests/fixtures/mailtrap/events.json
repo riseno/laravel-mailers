@@ -1,0 +1,136 @@
+{
+  "events": [
+    {
+      "event": "delivery",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "a1c3e6b2-7f40-4a51-9a39-5b1f0d3c2e01",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      }
+    },
+    {
+      "event": "bounce",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "bede7236-2284-43d6-a953-1fdcafd0fdbc",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "response": "[CS01] Message rejected due to local policy",
+      "response_code": 555,
+      "bounce_category": "spam"
+    },
+    {
+      "event": "soft bounce",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "c2d4f7a3-8e51-4b62-8b4a-6c2e1e4d3f02",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "response": "4.7.1 Temporary error, please retry",
+      "response_code": 451,
+      "bounce_category": "greylisting"
+    },
+    {
+      "event": "open",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "d3e5a8b4-9f62-4c73-9c5b-7d3f2f5e4a03",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "ip": "192.168.1.42",
+      "user_agent": "Mozilla/5.0"
+    },
+    {
+      "event": "click",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "e4f6b9c5-a073-4d84-ad6c-8e4a3a6f5b04",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "url": "https://example.com/track",
+      "ip": "192.168.1.42",
+      "user_agent": "Mozilla/5.0"
+    },
+    {
+      "event": "unsubscribe",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "f5a7cad6-b184-4e95-be7d-9f5b4b7a6c05",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "ip": "192.168.1.42",
+      "user_agent": "Mozilla/5.0"
+    },
+    {
+      "event": "spam",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "a6b8dbe7-c295-4fa6-8f8e-af6c5c8b7d06",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      }
+    },
+    {
+      "event": "reject",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "b7c9ecf8-d3a6-40b7-9a9f-b07d6d9c8e07",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "reason": "unsubscribed"
+    },
+    {
+      "event": "suspension",
+      "timestamp": 1728669700,
+      "sending_stream": "transactional",
+      "message_id": "1df37d17-0286-4d8b-8edf-bc4ec5be86e6",
+      "email": "receiver@example.com",
+      "event_id": "c8daf0a9-e4b7-41c8-ab0a-c18e7ead9f08",
+      "sending_domain_name": "examplesender.com",
+      "category": "shipping",
+      "custom_variables": {
+        "order_id": "42"
+      },
+      "reason": "other"
+    }
+  ]
+}

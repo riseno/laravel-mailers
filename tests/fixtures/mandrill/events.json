@@ -1,0 +1,335 @@
+[
+  {
+    "event": "send",
+    "_id": "7761629",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "delivered",
+    "_id": "7761629",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [
+        {
+          "ts": 1365109999,
+          "type": "sent",
+          "diag": "250 2.0.0 OK",
+          "source_ip": "127.0.0.1",
+          "destination_ip": "127.0.0.1",
+          "size": 1024
+        }
+      ],
+      "opens": [],
+      "clicks": [],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "hard_bounce",
+    "_id": "7761633",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "bounced",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761633",
+      "_version": "123",
+      "subaccount": null,
+      "diag": "smtp;550 5.1.1 The email account that you tried to reach does not exist.",
+      "bounce_description": "bad_mailbox",
+      "template": null
+    }
+  },
+  {
+    "event": "soft_bounce",
+    "_id": "7761634",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "soft-bounced",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761634",
+      "_version": "123",
+      "subaccount": null,
+      "diag": "smtp;552 5.2.2 Mailbox full",
+      "bounce_description": "mailbox_full",
+      "template": null
+    }
+  },
+  {
+    "event": "deferral",
+    "_id": "7761631",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [
+        {
+          "ts": 1365109999,
+          "type": "deferred",
+          "diag": "451 4.3.5 Server busy, try again later",
+          "source_ip": "127.0.0.1",
+          "destination_ip": "127.0.0.1",
+          "size": 0
+        }
+      ],
+      "opens": [],
+      "clicks": [],
+      "state": "deferred",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761631",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "open",
+    "_id": "7761629",
+    "ts": 1365111111,
+    "ip": "127.0.0.1",
+    "location": {
+      "country_short": "FR",
+      "country": "France",
+      "city": "Paris"
+    },
+    "user_agent": "Mozilla/5.0",
+    "user_agent_parsed": {
+      "type": "Email Client",
+      "ua_family": "Apple Mail"
+    },
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [
+        {
+          "ts": 1365111111
+        }
+      ],
+      "clicks": [],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "click",
+    "_id": "7761629",
+    "ts": 1365111111,
+    "url": "https://www.eiffelflowers.biz/news/ultraviolet-sale",
+    "ip": "127.0.0.1",
+    "location": null,
+    "user_agent": "Mozilla/5.0",
+    "user_agent_parsed": null,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [
+        {
+          "ts": 1365111111
+        }
+      ],
+      "clicks": [
+        {
+          "ts": 1365111111,
+          "url": "https://www.eiffelflowers.biz/news/ultraviolet-sale"
+        }
+      ],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "spam",
+    "_id": "7761629",
+    "ts": 1365112222,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "unsub",
+    "_id": "7761629",
+    "ts": 1365113333,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "sent",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761629",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": null,
+      "template": null
+    }
+  },
+  {
+    "event": "reject",
+    "_id": "7761635",
+    "ts": 1365109999,
+    "msg": {
+      "ts": 1365109999,
+      "subject": "Your order shipped",
+      "email": "foo@example.com",
+      "sender": "orders@example.com",
+      "tags": [
+        "shipping"
+      ],
+      "smtp_events": [],
+      "opens": [],
+      "clicks": [],
+      "state": "rejected",
+      "metadata": {
+        "order_id": 42
+      },
+      "_id": "7761635",
+      "_version": "123",
+      "subaccount": null,
+      "diag": null,
+      "bounce_description": "rejected: the recipient is on the denylist",
+      "template": null
+    }
+  },
+  {
+    "type": "blacklist",
+    "action": "add",
+    "reject": {
+      "reason": "hard-bounce",
+      "detail": "",
+      "email": "foo@example.com",
+      "created_at": "2013-04-04 21:13:19",
+      "expires_at": "2013-05-04 21:13:19",
+      "last_event_at": "2013-04-04 21:13:19",
+      "expired": false,
+      "subaccount": null,
+      "sender": null
+    },
+    "ts": 1365110000
+  }
+]

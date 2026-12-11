@@ -1,0 +1,47 @@
+[package]
+name = "laravel-mailers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Mandrill, Mailjet, MailerSend and Mailtrap mail transports for Laravel Rust, over each service's HTTPS API: metadata, categories, tracking, templates and scheduling through the framework's message API, and verified webhooks stored once and dispatched as delivered, bounced, complained, opened, clicked, unsubscribed, deferred and rejected events."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-mailers"
+homepage = "https://packages.atomesh.io/packages/laravel-mailers"
+keywords = ["laravel", "email", "mandrill", "mailjet", "mailtrap"]
+categories = ["web-programming", "email"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# The webhook store needs a database driver to build.
+features = ["mandrill", "mailjet", "mailersend", "mailtrap", "laravel/database-sqlite"]
+
+[features]
+# None by default, as laravel-aws: an application turns on the services it sends through.
+default = []
+mandrill = []
+mailjet = []
+mailersend = []
+mailtrap = []
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+# `Rejection` and `Refused`, the framework's own errors for a provider's refusal, which tell a
+# queued email to retry or to stop; `laravel` doesn't re-export them.
+laravel-queue = { package = "laravel-rust-queue", version = "=0.3.0", default-features = false }
+# The rest are already in laravel-rust's tree. `ring` signs and checks the webhooks (HMAC-SHA1 for
+# Mandrill, HMAC-SHA256 for MailerSend and Mailtrap) and hashes the events that have no id;
+# `subtle` compares Mailjet's secret in constant time.
+base64 = "0.23"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

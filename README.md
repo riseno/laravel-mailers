@@ -1,0 +1,371 @@
+# laravel-mailers
+
+Mandrill, Mailjet, MailerSend and Mailtrap mail transports for
+[Laravel Rust](https://laravel.com/rust), over each service's HTTPS API: metadata, categories,
+tracking, templates and scheduling through the framework's own message API, and each service's
+webhooks verified, stored once, queued and dispatched as Laravel events, so bounces and complaints
+reach your application.
+
+## At a glance
+
+```rust,no_run
+// Cargo.toml:  laravel-mailers = { version = "0.1", features = ["mandrill"] }   // mailjet, mailersend, mailtrap
+// src/app.rs:  providers.add(laravel_mailers::MailersServiceProvider::new());
+// .env:        MAIL_MAILER=mandrill and MANDRILL_API_KEY=md-...   (Mailjet: MAILJET_API_KEY, MAILJET_SECRET_KEY;
+//              MailerSend: MAILERSEND_API_KEY; Mailtrap: MAILTRAP_API_KEY, MAILTRAP_SANDBOX=true for a testing inbox)
+use laravel::event::{Event, listener};
+use laravel::mail::{self, Message};
+use laravel_mailers::{Bounced, Category, Tracking, mandrill};
+
+# async fn example() -> laravel::Result<()> {
+let sent = mail::to("ada@example.com")
+    .send(Message::new()
+        .subject("Your order shipped")
+        .html("<p>Order 1042 is on its way.</p>")
+        .tag("order_id", "1042")                // metadata: back on every webhook event
+        .with(Category::new("shipping"))        // the service's tag, campaign or category
+        .with(Tracking::new().clicks(false)))   // this email's open and click tracking
+    .await?;
+println!("{:?}", sent.id());                    // the service's message ID
+let welcome = Message::new().with(mandrill::Template::new("welcome").variable("name", "Ada")); // mailjet::, mailersend::, mailtrap::
+# Ok(()) }
+// Webhooks: POST /laravel-mailers/{mandrill,mailjet,mailersend,mailtrap}, checked with MANDRILL_WEBHOOK_KEY,
+// MAILJET_WEBHOOK_SECRET, MAILERSEND_WEBHOOK_SECRET or MAILTRAP_WEBHOOK_SECRET, stored once, queued, and dispatched
+// as Delivered, Bounced { hard }, Complained, Opened, Clicked { url }, Unsubscribed, Deferred or Rejected.
+#[listener]
+pub async fn suppress(event: Event<Bounced>) {
+    if event.hard { /* stop sending to event.recipient */ }
+}
+```
+
+`docs/api.md` has the reference: every option per service, every setting, the webhook events
+and the errors.
+
+- [Install](#install)
+- [Mandrill](#mandrill)
+- [Mailjet](#mailjet)
+- [MailerSend](#mailersend)
+- [Mailtrap](#mailtrap)
+- [Handle bounces and complaints](#handle-bounces-and-complaints)
+- [Send through a second account](#send-through-a-second-account)
+- [Errors and retries](#errors-and-retries)
+- [Run on many servers](#run-on-many-servers)
+- [Test your application](#test-your-application)
+- [What isn't supported yet](#what-isnt-supported-yet)
+
+## Install
+
+Requirements: Rust 1.99 and `laravel-rust` 0.3.0 with a database driver, as the webhook events
+are stored in your database. Turn on the services you send through; none is on by default.
+
+```toml
+[dependencies]
+laravel-mailers = { version = "0.1", features = ["mandrill", "mailtrap"] }
+```
+
+Register the provider in `src/app.rs`, and run `migrate` for the `mailers_webhook_events` table:
+
+```rust,no_run
+use laravel::Application;
+
+Application::configure().with_providers(|providers| {
+    providers.add(laravel_mailers::MailersServiceProvider::new());
+});
+```
+
+The provider defines a mailer named after each service whose feature is on. Pick one with
+`MAIL_MAILER`, as you would `resend`, or send one email through another with
+`mail::mailer("mailtrap")`. A mailer without its key fails to send with a message that names the
+variable to set.
+
+## Mandrill
+
+```ini
+MAIL_MAILER=mandrill
+MANDRILL_API_KEY=md-...          # Settings → SMTP & API Info; MANDRILL_SECRET works too
+```
+
+**Send.** Every field of the message goes: recipients (shown to each other, as `To` and `Cc`
+say), reply-to, HTML and text, attachments and `embed`ded images, headers, `tag`s as metadata,
+the `Category` as its tag, `Tracking`. The send returns the first recipient's `_id`.
+
+```rust,no_run
+use laravel::mail::{self, Message};
+use laravel_mailers::Category;
+
+# async fn example() -> laravel::Result<()> {
+let sent = mail::to("ada@example.com")
+    .send(Message::new().subject("Your receipt").text("Thanks!").with(Category::new("receipts")))
+    .await?;
+# Ok(()) }
+```
+
+**Use a template.** The template supplies the body; its merge variables are
+`global_merge_vars`:
+
+```rust,no_run
+use laravel::mail::Message;
+use laravel_mailers::mandrill::Template;
+
+let message = Message::new()
+    .subject("Welcome to Acme")
+    .with(Template::new("welcome").variable("first_name", "Ada"));
+```
+
+**Schedule it.** Mandrill keeps the email until then, up to a year:
+
+```rust,no_run
+use laravel::mail::Message;
+use laravel::time::ToSpan;
+use laravel_mailers::mandrill::SendAt;
+
+# fn example() -> laravel::Result<()> {
+let tomorrow = laravel::now().checked_add(1.day())?.timestamp();
+let message = Message::new().subject("Your trial ends tomorrow").text("..").with(SendAt::new(tomorrow));
+# Ok(()) }
+```
+
+**Receive its webhooks.** In Settings → Webhooks, add `https://your-app.example/laravel-mailers/mandrill`
+for the events you want (Mandrill checks it with a `HEAD` request first), then copy its key:
+
+```ini
+MANDRILL_WEBHOOK_KEY=...
+MANDRILL_WEBHOOK_URL=https://your-app.example/laravel-mailers/mandrill   # only when it isn't APP_URL's
+```
+
+Mandrill signs the URL it posts to, so behind a proxy whose URL isn't `APP_URL`, set
+`MANDRILL_WEBHOOK_URL` to the URL exactly as Mandrill has it.
+
+## Mailjet
+
+```ini
+MAIL_MAILER=mailjet
+MAILJET_API_KEY=...              # Account settings → API keys; MAILJET_APIKEY works too
+MAILJET_SECRET_KEY=...           # MAILJET_APISECRET works too
+```
+
+**Send.** As Mandrill, with one difference: Mailjet takes one reply-to address. The `tag`s travel
+as JSON in `EventPayload`, the `Category` is the campaign (`CustomCampaign`), and the send returns
+the first recipient's `MessageID`.
+
+```rust,no_run
+use laravel::mail::{self, Message};
+
+# async fn example() -> laravel::Result<()> {
+mail::mailer("mailjet").to("ada@example.com").send(Message::new().subject("Hi").text("Hello")).await?;
+# Ok(()) }
+```
+
+**Use a template.** Templates use Mailjet's template language, `{{var:first_name}}`:
+
+```rust,no_run
+use laravel::mail::Message;
+use laravel_mailers::mailjet::Template;
+
+let message = Message::new().with(Template::new(4_321_987).variable("first_name", "Ada"));
+```
+
+**Receive its webhooks.** Mailjet signs nothing, so its URL carries a secret of yours. In Account
+settings → Event notifications, set each event's URL to
+`https://mailjet:SECRET@your-app.example/laravel-mailers/mailjet` (any user name), or
+`https://your-app.example/laravel-mailers/mailjet/SECRET` where basic auth can't be used, and turn
+on "group events":
+
+```ini
+MAILJET_WEBHOOK_SECRET=SECRET
+```
+
+## MailerSend
+
+```ini
+MAIL_MAILER=mailersend
+MAILERSEND_API_KEY=mlsn....      # Integrations → API tokens
+```
+
+**Send.** As Mandrill, with one reply-to address. MailerSend keeps tags but no metadata, so each
+`tag("order_id", "1042")` becomes the tag `order_id:1042`, which its webhook events give back as
+metadata; with the `Category`, that's at most five. Custom headers need a Professional plan. The
+send returns `X-Message-Id`.
+
+```rust,no_run
+use laravel::mail::{self, Message};
+
+# async fn example() -> laravel::Result<()> {
+mail::mailer("mailersend").to("ada@example.com").send(Message::new().subject("Hi").text("Hello")).await?;
+# Ok(()) }
+```
+
+**Use a template, and schedule it.** The variables go to every `To` recipient
+(`personalization`); MailerSend holds a scheduled email up to 72 hours:
+
+```rust,no_run
+use laravel::mail::Message;
+use laravel::time::ToSpan;
+use laravel_mailers::mailersend::{SendAt, Template};
+
+# fn example() -> laravel::Result<()> {
+let tonight = laravel::now().checked_add(8.hours())?.timestamp();
+let message = Message::new()
+    .with(Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada"))
+    .with(SendAt::new(tonight));
+# Ok(()) }
+```
+
+**Receive its webhooks.** In Domains → your domain → Webhooks, add
+`https://your-app.example/laravel-mailers/mailersend`, then copy its signing secret. Subscribe to
+`activity.opened` or `activity.opened_unique`, not both, or each first open arrives twice (the
+same for clicks):
+
+```ini
+MAILERSEND_WEBHOOK_SECRET=...
+```
+
+## Mailtrap
+
+```ini
+MAIL_MAILER=mailtrap
+MAILTRAP_API_KEY=...             # Settings → API Tokens
+```
+
+**Send.** As Mandrill, with one reply-to address. The `tag`s are `custom_variables`, the
+`Category` is its category, and `Tracking` is ignored, as Mailtrap tracks per sending domain. The
+send returns the first of `message_ids`.
+
+```rust,no_run
+use laravel::mail::{self, Message};
+
+# async fn example() -> laravel::Result<()> {
+mail::mailer("mailtrap").to("ada@example.com").send(Message::new().subject("Hi").text("Hello")).await?;
+# Ok(()) }
+```
+
+**Send to a testing inbox.** On staging, send into a Mailtrap sandbox instead; its ID is the
+number in the inbox's URL. A sandbox without an inbox fails rather than send for real:
+
+```ini
+MAILTRAP_SANDBOX=true
+MAILTRAP_INBOX_ID=2345678
+```
+
+**Use a template.** It supplies the subject and the body, so the message sets neither:
+
+```rust,no_run
+use laravel::mail::Message;
+use laravel_mailers::mailtrap::Template;
+
+let message = Message::new()
+    .with(Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96").variable("first_name", "Ada"));
+```
+
+**Receive its webhooks.** In Settings → Webhooks, add
+`https://your-app.example/laravel-mailers/mailtrap`, then copy its signing secret:
+
+```ini
+MAILTRAP_WEBHOOK_SECRET=...
+```
+
+## Handle bounces and complaints
+
+Each webhook event becomes one of eight Laravel events. Every one carries the `service`, its
+`event_id`, the `message_id` a send returned, the `recipient`, `at`, the `tags`, the `metadata`
+your `tag`s set, a `reason` when the service gives one, and the service's `payload`:
+
+```rust,no_run
+use laravel::event::{Event, listener};
+use laravel_mailers::{Bounced, Complained, Unsubscribed};
+
+#[listener(queued)]
+pub async fn bounced(event: Event<Bounced>) -> laravel::Result<()> {
+    if event.hard {
+        // Suppress event.recipient: the address can't receive email.
+    }
+    Ok(())
+}
+
+#[listener(queued)]
+pub async fn complained(event: Event<Complained>) {
+    // Suppress event.recipient: they marked the email as spam.
+}
+
+#[listener]
+pub async fn unsubscribed(event: Event<Unsubscribed>) {
+    tracing::info!(recipient = event.recipient, order = ?event.metadata.get("order_id"), "unsubscribed");
+}
+```
+
+The others are `Delivered`, `Opened`, `Clicked` (with the `url`), `Deferred` and `Rejected`;
+`docs/api.md` lists which service event becomes which. A webhook needs its secret set, or its route
+answers 404. Queue the listeners that must not be lost: a failing listener that runs inline is
+reported, and the event isn't delivered again.
+
+## Send through a second account
+
+A second key is a second mailer, as with Resend, in a `src/config/mail.rs` of yours:
+
+```rust,no_run
+use laravel::config::mail::Mail;
+use laravel::config::{self, Env};
+
+#[config::section]
+fn mail(env: &Env) -> Mail {
+    let mut mail = Mail::from_env(env);
+    mail.add_mailer("marketing", laravel_mailers::Mandrill::new(env.require::<String>("MANDRILL_MARKETING_KEY")));
+    mail
+}
+```
+
+Each service has one webhook route and secret, which a second account of the same service shares.
+
+## Errors and retries
+
+A service's error becomes the framework's `Rejection`, the error Resend's transport returns, with
+the service's own message, such as `Mandrill rejected the email with HTTP 500: Invalid API key`.
+A queued email retries after a rate limit (429) or an outage (5xx) and fails at once otherwise.
+Mandrill answers most errors with 500, so its error `name` decides: `GeneralError` and
+`ServiceUnavailable` retry. An email whose every recipient the service refused, and a message a
+service can't take (two reply-to addresses for Mailjet, a template with a body), fail without a
+retry, with what to change. Keys never appear in an error, a log line or `Debug`.
+
+## Run on many servers
+
+Each webhook event is stored once under its ID (Mandrill and Mailjet send none, so a SHA-256 of the
+event stands in), and the queued `ProcessWebhook` marks each processed in the transaction that
+dispatches its Laravel event. A retried delivery, two servers that receive it at once, and two
+workers all dispatch it once. `mailers:prune` runs daily on one server and deletes processed
+events after `MAILERS_WEBHOOK_RETENTION_DAYS` (7), longer than any service retries.
+
+## Test your application
+
+The framework's `mail::fake()` records email before any transport, so your tests need no keys and
+reach no service. The recorded email has the options on it:
+
+```rust,no_run
+use laravel::mail::{self, Message};
+use laravel_mailers::{Category, mandrill};
+
+# async fn example() -> laravel::Result<()> {
+let mail = mail::fake();
+// ... the code under test sends the welcome email ...
+mail.assert_sent_where::<Message>(|sent| {
+    sent.has_to("ada@example.com")
+        && sent.option::<mandrill::Template>().unwrap() == Some(mandrill::Template::new("welcome"))
+        && sent.option::<Category>().unwrap() == Some(Category::new("onboarding"))
+});
+# Ok(()) }
+```
+
+To test a listener, dispatch the event yourself, or post a signed delivery to the webhook as this
+crate's `tests/webhooks.rs` does.
+
+## What isn't supported yet
+
+- No service has an idempotency key, so a send that times out after the service took it can
+  arrive twice on retry, as with SES.
+- `SentMessage` holds one ID, the first recipient's; Mandrill and Mailjet give each recipient
+  their own, which their events carry.
+- Per-recipient merge variables, Mandrill subaccounts and IP pools, Mailjet's sandbox mode and
+  Mailtrap's batch sending.
+- One webhook secret per service.
+
+Testing the crate: `cargo test --all-features` runs on SQLite; `TEST_DATABASE_URL` runs the
+database tests on PostgreSQL or MySQL. No test reaches a service.

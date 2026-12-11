@@ -1,0 +1,225 @@
+//! Mailtrap: the option that only the `mailtrap` transport reads, and the transport, which sends
+//! with the Email Sending API or into a sandbox (testing inbox).
+//!
+//! ```
+//! use laravel::mail::Message;
+//! use laravel_mailers::mailtrap;
+//!
+//! let welcome = Message::new()
+//!     .with(mailtrap::Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96").variable("first_name", "Ada"));
+//! ```
+
+use laravel::mail::{Email, SentMessage, Transport, TransportOption};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::{
+    CLIENT, Category, address, addresses, files, headers, metadata, one_reply_to, refused,
+    rejection, template_only,
+};
+use crate::{Error, Mailtrap};
+
+/// A Mailtrap template that supplies the email's subject and body, with its variables
+/// (`template_variables`).
+///
+/// ```
+/// use laravel::mail::Message;
+/// use laravel_mailers::mailtrap::Template;
+///
+/// let message = Message::new()
+///     .with(Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96").variable("total", "$42.00"));
+/// ```
+///
+/// Mailtrap takes no subject or body with a template, so the message sets neither.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Template {
+    uuid: String,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    variables: Map<String, Value>,
+}
+
+impl Template {
+    /// Use the template with this UUID, from its page in Mailtrap.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailtrap::Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96");
+    /// ```
+    pub fn new(uuid: impl Into<String>) -> Self {
+        Self {
+            uuid: uuid.into(),
+            variables: Map::new(),
+        }
+    }
+
+    /// Set a variable to a string, number or other JSON value, as `{{first_name}}` reads it.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailtrap::Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96").variable("first_name", "Ada");
+    /// ```
+    #[must_use]
+    pub fn variable(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.variables.insert(name.into(), value.into());
+        self
+    }
+}
+
+impl TransportOption for Template {
+    const NAME: &'static str = "mailtrap.template";
+}
+
+/// Sends email through Mailtrap's Email Sending API, or into a sandbox inbox.
+pub(crate) struct MailtrapTransport {
+    mailer: String,
+    settings: Mailtrap,
+}
+
+impl MailtrapTransport {
+    pub(crate) fn new(mailer: &str, settings: Mailtrap) -> Self {
+        Self {
+            mailer: mailer.to_owned(),
+            settings,
+        }
+    }
+
+    /// The URL to send to: the sandbox inbox's, or the sending API's.
+    fn url(&self) -> laravel::Result<String> {
+        let endpoint = |default: &str| {
+            self.settings
+                .endpoint
+                .as_deref()
+                .unwrap_or(default)
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        if !self.settings.sandbox {
+            return Ok(format!(
+                "{}/api/send",
+                endpoint("https://send.api.mailtrap.io")
+            ));
+        }
+        let Some(inbox) = self.settings.inbox_id else {
+            return Err(Error::NotConfigured {
+                mailer: self.mailer.clone(),
+                variable: "MAILTRAP_INBOX_ID",
+            }
+            .into());
+        };
+
+        Ok(format!(
+            "{}/api/send/{inbox}",
+            endpoint("https://sandbox.api.mailtrap.io")
+        ))
+    }
+}
+
+impl Transport for MailtrapTransport {
+    async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
+        super::require(&self.settings.key, &self.mailer, "MAILTRAP_API_KEY")?;
+        let url = self.url()?;
+        let body = payload(email).await?;
+
+        let response = CLIENT
+            .post(url)
+            .token(&self.settings.key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| super::unreachable("Mailtrap", error))?;
+        let result = response.json::<Value>().unwrap_or_default();
+        if !response.successful() {
+            // `{"success": false, "errors": ["..."]}`, or field errors as an object.
+            let errors: Vec<String> = match &result["errors"] {
+                Value::Array(errors) => errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                Value::Object(fields) => fields
+                    .iter()
+                    .map(|(field, reasons)| format!("{field}: {reasons}"))
+                    .collect(),
+                Value::String(error) => vec![error.clone()],
+                _ => Vec::new(),
+            };
+            let message = if errors.is_empty() {
+                super::text(&response)
+            } else {
+                errors.join("; ")
+            };
+            return Err(rejection("Mailtrap", response, message, false));
+        }
+
+        // `message_ids` has one per recipient, To first.
+        let id = result["message_ids"][0]
+            .as_str()
+            .or_else(|| result["message_id"].as_str());
+        Ok(id.map_or_else(SentMessage::default, SentMessage::new))
+    }
+}
+
+async fn payload(email: &Email) -> laravel::Result<Value> {
+    let mut body = json!({
+        "from": address(email.from()),
+        "to": addresses(email.to()),
+    });
+    let fields = body.as_object_mut().expect("the body is an object");
+    for (field, list) in [("cc", email.cc()), ("bcc", email.bcc())] {
+        if !list.is_empty() {
+            fields.insert(field.into(), addresses(list));
+        }
+    }
+    if let Some(reply_to) = one_reply_to(email, "Mailtrap")? {
+        fields.insert("reply_to".into(), address(reply_to));
+    }
+    if let Some(text) = email.text() {
+        fields.insert("text".into(), text.into());
+    }
+    if let Some(html) = email.html() {
+        fields.insert("html".into(), html.into());
+    }
+    let headers = headers(email);
+    if !headers.is_empty() {
+        fields.insert("headers".into(), headers.into());
+    }
+    let metadata = metadata(email);
+    if !metadata.is_empty() {
+        fields.insert("custom_variables".into(), metadata.into());
+    }
+    if let Some(category) = email.option::<Category>()? {
+        fields.insert("category".into(), category.name().into());
+    }
+
+    let mut attachments = Vec::new();
+    for file in files(email).await? {
+        let mut entry =
+            json!({ "content": file.content, "filename": file.name, "type": file.mime });
+        match file.content_id {
+            Some(content_id) => {
+                entry["disposition"] = "inline".into();
+                entry["content_id"] = content_id.into();
+            }
+            None => entry["disposition"] = "attachment".into(),
+        }
+        attachments.push(entry);
+    }
+    if !attachments.is_empty() {
+        fields.insert("attachments".into(), attachments.into());
+    }
+
+    if let Some(template) = email.option::<Template>()? {
+        template_only(email, "Mailtrap")?;
+        if !email.subject().is_empty() {
+            return Err(refused(
+                "a Mailtrap template supplies the email's subject, so the message can't set `subject`".to_owned(),
+            ));
+        }
+        fields.insert("template_uuid".into(), template.uuid.into());
+        if !template.variables.is_empty() {
+            fields.insert("template_variables".into(), template.variables.into());
+        }
+    } else {
+        fields.insert("subject".into(), email.subject().into());
+    }
+
+    Ok(body)
+}
