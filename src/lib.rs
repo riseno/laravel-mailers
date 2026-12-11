@@ -27,6 +27,7 @@ mod http;
 mod jobs;
 mod models;
 mod service_provider;
+pub mod testing;
 mod transports;
 
 #[cfg(feature = "mailersend")]
@@ -38,7 +39,7 @@ pub use config::Mailjet;
 pub use config::Mailtrap;
 #[cfg(feature = "mandrill")]
 pub use config::Mandrill;
-pub use error::Error;
+pub use error::{Error, refused};
 pub use events::{
     Bounced, Clicked, Complained, Deferred, Delivered, Opened, Rejected, Service, Unsubscribed,
 };

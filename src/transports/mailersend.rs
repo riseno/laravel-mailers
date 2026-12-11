@@ -11,13 +11,12 @@
 //! ```
 
 use laravel::mail::{Email, SentMessage, Transport, TransportOption};
-use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Tracking, address, addresses, category, files, one_reply_to, refused, rejection,
-    screened, template_only,
+    Clients, Tracking, address, addresses, category, one_reply_to, refused, rejection, screened,
+    template_only,
 };
 use crate::MailerSend;
 
@@ -66,50 +65,38 @@ impl Template {
         self.variables.insert(name.into(), value.into());
         self
     }
+
+    /// The template's ID.
+    ///
+    /// ```
+    /// assert_eq!(laravel_mailers::mailersend::Template::new("z86org8kz1zl4j7w").id(), "z86org8kz1zl4j7w");
+    /// ```
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The variables, by name.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailersend::Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada");
+    /// assert_eq!(template.variables()["first_name"], "Ada");
+    /// ```
+    #[must_use]
+    pub const fn variables(&self) -> &Map<String, Value> {
+        &self.variables
+    }
 }
 
 impl TransportOption for Template {
     const NAME: &'static str = "mailersend.template";
 }
 
-/// When MailerSend sends the email, at most 72 hours ahead; MailerSend keeps it until then. To
-/// send later through any service, queue the email with `delay`.
-///
-/// ```
-/// use laravel::mail::Message;
-/// use laravel::time::ToSpan;
-/// use laravel_mailers::mailersend::SendAt;
-///
-/// # fn example() -> laravel::Result<()> {
-/// let tonight = laravel::now().checked_add(8.hours())?.timestamp();
-/// let message = Message::new().subject("Tonight's digest").with(SendAt::new(tonight));
-/// # Ok(()) }
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendAt(Timestamp);
-
-impl SendAt {
-    /// Send at this moment.
-    ///
-    /// ```
-    /// use laravel::time::Timestamp;
-    ///
-    /// let at = laravel_mailers::mailersend::SendAt::new(Timestamp::from_second(1_798_761_600).unwrap());
-    /// ```
-    #[must_use]
-    pub const fn new(at: Timestamp) -> Self {
-        Self(at)
-    }
-}
-
-impl TransportOption for SendAt {
-    const NAME: &'static str = "mailersend.send_at";
-}
-
 /// Sends email through MailerSend's email API.
 pub(crate) struct MailerSendTransport {
     mailer: String,
     settings: MailerSend,
+    clients: Clients,
 }
 
 impl MailerSendTransport {
@@ -117,6 +104,7 @@ impl MailerSendTransport {
         Self {
             mailer: mailer.to_owned(),
             settings,
+            clients: Clients::new(),
         }
     }
 }
@@ -124,9 +112,11 @@ impl MailerSendTransport {
 impl Transport for MailerSendTransport {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         super::require(&self.settings.key, &self.mailer, "MAILERSEND_API_KEY")?;
-        let body = payload(email).await?;
+        let body = payload(email, &self.clients).await?;
 
-        let response = CLIENT
+        let response = self
+            .clients
+            .api
             .post(format!(
                 "{}/v1/email",
                 self.settings.endpoint.trim_end_matches('/')
@@ -193,7 +183,7 @@ fn suppressed(result: &Value) -> String {
         .join("; ")
 }
 
-async fn payload(email: &Email) -> laravel::Result<Value> {
+async fn payload(email: &Email, clients: &Clients) -> laravel::Result<Value> {
     let mut body = json!({
         "from": address(email.from()),
         "to": addresses(email.to()),
@@ -245,7 +235,7 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     );
     if tags.len() > MAX_TAGS {
         return Err(refused(format!(
-            "MailerSend takes at most {MAX_TAGS} tags, and the email has {}: the category and each `tag` count as one",
+            "MailerSend takes at most {MAX_TAGS} tags, and the email has {}, counting the category and each `tag`: remove some",
             tags.len()
         )));
     }
@@ -266,7 +256,7 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     }
 
     let mut attachments = Vec::new();
-    for file in files(email).await? {
+    for file in clients.files(email).await? {
         let mut entry = json!({ "content": file.content, "filename": file.name });
         if let Some(content_id) = file.content_id {
             entry["disposition"] = "inline".into();
@@ -290,9 +280,5 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
             fields.insert("personalization".into(), personalization.into());
         }
     }
-    if let Some(SendAt(at)) = email.option::<SendAt>()? {
-        fields.insert("send_at".into(), at.as_second().into());
-    }
-
     Ok(body)
 }

@@ -24,7 +24,8 @@ use serde_json::Value;
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
 pub const MANDRILL_WEBHOOK_KEY: &str = "mandrill-webhook-key";
-pub const MAILJET_WEBHOOK_SECRET: &str = "mailjet-webhook-secret";
+/// At least 32 characters, or the application refuses to boot.
+pub const MAILJET_WEBHOOK_SECRET: &str = "mailjet-webhook-secret-0123456789";
 pub const MAILERSEND_WEBHOOK_SECRET: &str = "mailersend-webhook-secret";
 pub const MAILTRAP_WEBHOOK_SECRET: &str = "mailtrap-webhook-secret";
 /// The URL Mandrill signs, from `APP_URL`.
@@ -52,13 +53,17 @@ pub const ENV: &[(&str, &str)] = &[
 /// An instance with the tests' variables and `extra` on top, and no database, for tests that only
 /// send.
 pub fn app(extra: &[(&str, &str)]) -> Application {
+    builder(extra).create()
+}
+
+/// The configuration of an instance with no database.
+pub fn builder(extra: &[(&str, &str)]) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs(ENV.iter().chain(extra).copied())
         .with_providers(|providers| {
             providers.add(MailersServiceProvider::new());
         })
-        .create()
 }
 
 /// Several instances of one application on one database.

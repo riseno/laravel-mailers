@@ -166,6 +166,17 @@ pub(crate) fn signed_sha256_hex(secret: &str, body: &[u8], signature: &str) -> b
     hmac::verify(&key, body, &tag).is_ok()
 }
 
+/// The hex HMAC-SHA256 of the body, keyed with the secret: MailerSend's and Mailtrap's signature.
+pub(crate) fn sign_sha256_hex(secret: &str, body: &[u8]) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+
+    lowercase_hex(hmac::sign(&key, body).as_ref())
+}
+
+fn lowercase_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn hex(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
     // `from_str_radix` also takes a sign, so `+c` would pass for `0c`.
@@ -213,11 +224,7 @@ pub(crate) fn hash(event: &Value) -> String {
     let mut canonical = String::new();
     write(event, &mut canonical);
 
-    digest::digest(&digest::SHA256, canonical.as_bytes())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lowercase_hex(digest::digest(&digest::SHA256, canonical.as_bytes()).as_ref())
 }
 
 /// A JSON value as text: strings as they are, numbers and booleans written out, `null` as none.
@@ -277,6 +284,7 @@ mod tests {
         // `printf 'hello' | openssl dgst -sha256 -hmac secret`
         let signature = "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b";
 
+        assert_eq!(sign_sha256_hex("secret", b"hello"), signature);
         assert!(signed_sha256_hex("secret", b"hello", signature));
         assert!(signed_sha256_hex(
             "secret",

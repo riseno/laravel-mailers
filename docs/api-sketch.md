@@ -70,7 +70,6 @@ inbox), shaped like `laravel::config::mail::Resend`, with `[redacted]` keys in `
 | `.with(mailjet::Template::new(4321).variable(..))` | | `TemplateID`, `Variables` | | |
 | `.with(mailersend::Template::new("z86org8m").variable(..))` | | | `template_id`, `personalization` | |
 | `.with(mailtrap::Template::new("b81aabcd-..").variable(..))` | | | | `template_uuid`, `template_variables` |
-| `.with(mandrill::SendAt::new(at))`, `.with(mailersend::SendAt::new(at))` | `send_at` | | `send_at` | |
 
 Why this shape:
 
@@ -87,9 +86,9 @@ Why this shape:
 - **Templates are per service**, like `laravel::mail::resend::Template`: the IDs are the service's.
   A template supplies the body, so a message with a template and `html`/`text`/`view` fails, as
   Resend's does.
-- **Scheduling** is per service (`SendAt`), for the two that hold an email: Mandrill (up to a year)
-  and MailerSend (up to 72 hours). For every service, the framework's
-  `.queue(..).delay(..)` is the portable way to send later; README says so.
+- **Scheduling** is the framework's `.queue(..).delay(..)`, for every service. A per-service
+  `SendAt` for Mandrill and MailerSend, which hold an email, was sketched and shipped, then
+  dropped by the owner (2026-12-11), so the queue's delay is the one way to send later.
 - Reply-to: Mandrill takes it as a header; Mailjet, MailerSend and Mailtrap take one address and
   fail with a message for two. Inline images (`embed`) go as each service's inline attachment.
 - **Errors**: a service's error response becomes the framework's `Rejection` (the type Resend

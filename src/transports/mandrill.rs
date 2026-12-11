@@ -11,13 +11,11 @@
 //! ```
 
 use laravel::mail::{Email, SentMessage, Transport, TransportOption};
-use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Tracking, category, files, headers, metadata, refused, rejection, screened,
-    template_only,
+    Clients, Tracking, category, headers, metadata, refused, rejection, screened, template_only,
 };
 use crate::Mandrill;
 
@@ -66,50 +64,38 @@ impl Template {
         self.variables.insert(name.into(), value.into());
         self
     }
+
+    /// The template's slug or name.
+    ///
+    /// ```
+    /// assert_eq!(laravel_mailers::mandrill::Template::new("welcome").name(), "welcome");
+    /// ```
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The merge variables, by name.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mandrill::Template::new("welcome").variable("first_name", "Ada");
+    /// assert_eq!(template.variables()["first_name"], "Ada");
+    /// ```
+    #[must_use]
+    pub const fn variables(&self) -> &Map<String, Value> {
+        &self.variables
+    }
 }
 
 impl TransportOption for Template {
     const NAME: &'static str = "mandrill.template";
 }
 
-/// When Mandrill sends the email, at most a year ahead; Mandrill keeps it until then and lists it
-/// under scheduled messages. To send later through any service, queue the email with `delay`.
-///
-/// ```
-/// use laravel::mail::Message;
-/// use laravel::time::ToSpan;
-/// use laravel_mailers::mandrill::SendAt;
-///
-/// # fn example() -> laravel::Result<()> {
-/// let tomorrow = laravel::now().checked_add(1.day())?.timestamp();
-/// let message = Message::new().subject("Your trial ends tomorrow").with(SendAt::new(tomorrow));
-/// # Ok(()) }
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendAt(Timestamp);
-
-impl SendAt {
-    /// Send at this moment.
-    ///
-    /// ```
-    /// use laravel::time::Timestamp;
-    ///
-    /// let at = laravel_mailers::mandrill::SendAt::new(Timestamp::from_second(1_798_761_600).unwrap());
-    /// ```
-    #[must_use]
-    pub const fn new(at: Timestamp) -> Self {
-        Self(at)
-    }
-}
-
-impl TransportOption for SendAt {
-    const NAME: &'static str = "mandrill.send_at";
-}
-
 /// Sends email through Mandrill's API.
 pub(crate) struct MandrillTransport {
     mailer: String,
     settings: Mandrill,
+    clients: Clients,
 }
 
 impl MandrillTransport {
@@ -117,6 +103,7 @@ impl MandrillTransport {
         Self {
             mailer: mailer.to_owned(),
             settings,
+            clients: Clients::new(),
         }
     }
 }
@@ -124,12 +111,14 @@ impl MandrillTransport {
 impl Transport for MandrillTransport {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         super::require(&self.settings.key, &self.mailer, "MANDRILL_API_KEY")?;
-        let (path, mut body) = payload(email).await?;
+        let (path, mut body) = payload(email, &self.clients).await?;
         body["key"] = self.settings.key.clone().into();
 
-        let response = CLIENT
+        let response = self
+            .clients
+            .api
             .post(format!(
-                "{}/{path}",
+                "{}/api/1.0/{path}",
                 self.settings.endpoint.trim_end_matches('/')
             ))
             .json(body)
@@ -168,14 +157,14 @@ impl Transport for MandrillTransport {
             .collect();
 
         Err(refused(format!(
-            "Mandrill refused every recipient: {}. Check Mandrill's denylist and the sender's domain",
+            "Mandrill refused every recipient ({}): check its denylist and the sender's domain",
             reasons.join(", ")
         )))
     }
 }
 
 /// The endpoint and the request, without the key.
-async fn payload(email: &Email) -> laravel::Result<(&'static str, Value)> {
+async fn payload(email: &Email, clients: &Clients) -> laravel::Result<(&'static str, Value)> {
     let mut to = Vec::new();
     for (kind, list) in [("to", email.to()), ("cc", email.cc()), ("bcc", email.bcc())] {
         for recipient in list {
@@ -232,7 +221,7 @@ async fn payload(email: &Email) -> laravel::Result<(&'static str, Value)> {
     }
 
     let (mut attachments, mut images) = (Vec::new(), Vec::new());
-    for file in files(email).await? {
+    for file in clients.files(email).await? {
         match file.content_id {
             Some(content_id) => {
                 images.push(
@@ -268,10 +257,6 @@ async fn payload(email: &Email) -> laravel::Result<(&'static str, Value)> {
             body["message"]["global_merge_vars"] = variables.into();
         }
     }
-    if let Some(SendAt(at)) = email.option::<SendAt>()? {
-        body["send_at"] = at.strftime("%Y-%m-%d %H:%M:%S").to_string().into();
-    }
-
     Ok((path, body))
 }
 

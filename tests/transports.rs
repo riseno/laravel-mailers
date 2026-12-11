@@ -13,8 +13,7 @@ mod common;
 
 use laravel::http::client;
 use laravel::mail::{self, Attachment, Message, SentMessage};
-use laravel_mailers::{Category, Tracking};
-use laravel_queue::queue::delivery::refused;
+use laravel_mailers::{Category, Tracking, refused};
 use serde_json::{Value, json};
 
 /// A message with every field a transport maps.
@@ -82,8 +81,7 @@ fn failure(sent: laravel::Result<SentMessage>, says: &str) -> laravel::Error {
 
 #[cfg(feature = "mandrill")]
 mod mandrill {
-    use laravel::time::Timestamp;
-    use laravel_mailers::mandrill::{SendAt, Template};
+    use laravel_mailers::mandrill::Template;
 
     use super::*;
 
@@ -135,12 +133,11 @@ mod mandrill {
     }
 
     #[tokio::test]
-    async fn a_template_and_a_send_time_go_to_send_template() {
+    async fn a_template_goes_to_send_template() {
         common::app(&[])
             .scope(async || {
                 let message = Message::new()
-                    .with(Template::new("order-shipped").variable("first_name", "Ada").variable("items", 3))
-                    .with(SendAt::new(Timestamp::from_second(1_798_761_600).unwrap()));
+                    .with(Template::new("order-shipped").variable("first_name", "Ada").variable("items", 3));
                 let (sent, request) = send("mandrill", message, accepted()).await;
 
                 sent.unwrap();
@@ -152,13 +149,13 @@ mod mandrill {
                     body["message"]["global_merge_vars"],
                     json!([{ "name": "first_name", "content": "Ada" }, { "name": "items", "content": 3 }])
                 );
-                assert_eq!(body["send_at"], "2027-01-01 00:00:00");
+                assert!(body.get("send_at").is_none());
                 assert_eq!(body["message"]["from_email"], "orders@example.com");
                 assert_eq!(body["message"]["from_name"], "Acme");
 
                 let both = Message::new().text("Hi").with(Template::new("order-shipped"));
                 let (sent, request) = send("mandrill", both, accepted()).await;
-                assert!(refused(&failure(sent, "can't set `html`, `text` or `view`")));
+                assert!(refused(&failure(sent, "can't set `html`, `text` or `view`: remove them, or the template")));
                 assert!(request.is_none());
             })
             .await;
@@ -193,7 +190,7 @@ mod mandrill {
                     { "email": "charles@example.com", "status": "invalid", "_id": "def", "reject_reason": null },
                 ]));
                 let (sent, _) = send("mandrill", full_message(), rejected).await;
-                assert!(refused(&failure(sent, "ada@example.com (hard-bounce), charles@example.com (invalid)")));
+                assert!(refused(&failure(sent, "Mandrill refused every recipient (ada@example.com (hard-bounce), charles@example.com (invalid)): check its denylist")));
             })
             .await;
     }
@@ -355,8 +352,7 @@ mod mailjet {
 
 #[cfg(feature = "mailersend")]
 mod mailersend {
-    use laravel::time::Timestamp;
-    use laravel_mailers::mailersend::{SendAt, Template};
+    use laravel_mailers::mailersend::Template;
 
     use super::*;
 
@@ -402,12 +398,11 @@ mod mailersend {
     }
 
     #[tokio::test]
-    async fn a_template_personalizes_for_each_recipient_and_a_send_time_is_unix_seconds() {
+    async fn a_template_personalizes_for_each_recipient() {
         common::app(&[])
             .scope(async || {
                 let message = Message::new()
                     .with(Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada"))
-                    .with(SendAt::new(Timestamp::from_second(1_798_761_600).unwrap()))
                     .with(Tracking::new());
                 let (sent, request) = send("mailersend", message, accepted()).await;
 
@@ -418,7 +413,7 @@ mod mailersend {
                     body["personalization"],
                     json!([{ "email": "ada@example.com", "data": { "first_name": "Ada" } }])
                 );
-                assert_eq!(body["send_at"], 1_798_761_600);
+                assert!(body.get("send_at").is_none());
                 assert!(body.get("subject").is_none());
                 assert!(
                     body.get("settings").is_none(),
@@ -457,7 +452,7 @@ mod mailersend {
 
                 let tagged = (1..=5).fold(full_message(), |message, i| message.tag(format!("t{i}"), "x"));
                 let (sent, request) = send("mailersend", tagged, accepted()).await;
-                assert!(refused(&failure(sent, "MailerSend takes at most 5 tags, and the email has 7")));
+                assert!(refused(&failure(sent, "MailerSend takes at most 5 tags, and the email has 7, counting the category and each `tag`: remove some")));
                 assert!(request.is_none());
             })
             .await;
@@ -548,7 +543,7 @@ mod mailtrap {
 
                 let _ = failure(
                     sent,
-                    "the `mailtrap` mailer can't send until MAILTRAP_INBOX_ID is set",
+                    "the `mailtrap` mailer can't send until MAILTRAP_INBOX_ID is set to the sandbox inbox's ID, the number in its URL (or MAILTRAP_SANDBOX to `false`, to send for real)",
                 );
                 assert!(
                     request.is_none(),
@@ -568,7 +563,7 @@ mod mailtrap {
 
                 let _ = failure(
                     sent,
-                    "the `mailtrap` mailer can't send until MAILTRAP_SANDBOX is set",
+                    "the `mailtrap` mailer can't send until MAILTRAP_SANDBOX is set: `true` sends to the inbox MAILTRAP_INBOX_ID names, and `false` sends for real",
                 );
                 assert!(request.is_none());
             })
@@ -623,7 +618,7 @@ mod mailtrap {
                     accepted(),
                 )
                 .await;
-                assert!(refused(&failure(sent, "can't set `subject`")));
+                assert!(refused(&failure(sent, "can't set `subject`: remove it")));
             })
             .await;
     }
@@ -721,7 +716,7 @@ async fn url_attachments_together_stay_within_the_emails_25_mib() {
 
                 assert!(refused(&failure(
                     sent,
-                    "would take the email's attachments over 25 MiB"
+                    "would take the email's attachments over 25 MiB: link to the file in the email instead"
                 )));
                 assert!(
                     http.sent()
@@ -766,7 +761,7 @@ async fn url_attachments_on_internal_addresses_arent_downloaded() {
                         .await;
 
                     assert!(
-                        refused(&failure(sent, "isn't a public address")),
+                        refused(&failure(sent, "isn't a public address: attach a file from your own network with `Attachment::from_storage`")),
                         "{mailer} {url}"
                     );
                     assert!(http.sent().is_empty(), "{mailer} {url}");
@@ -804,10 +799,12 @@ async fn a_response_that_repeats_the_credentials_stays_out_of_the_error() {
 }
 
 /// An application's own test, as the README shows: the framework's mail fake records the email
-/// before any transport, with the options on it.
+/// before any transport, with the options on it, which their getters read.
 #[cfg(feature = "mandrill")]
 #[tokio::test]
 async fn an_applications_tests_use_the_frameworks_mail_fake() {
+    use laravel_mailers::mandrill;
+
     common::app(&[("MAIL_MAILER", "mandrill")])
         .scope(async || {
             let mail = mail::fake();
@@ -817,21 +814,155 @@ async fn an_applications_tests_use_the_frameworks_mail_fake() {
                 .send(
                     Message::new()
                         .subject("Welcome")
-                        .with(laravel_mailers::mandrill::Template::new("welcome"))
+                        .with(mandrill::Template::new("welcome").variable("name", "Ada"))
                         .with(Category::new("onboarding")),
                 )
                 .await
                 .unwrap();
 
             mail.assert_sent_where::<Message>(|sent| {
+                let template = sent.option::<mandrill::Template>().unwrap();
                 sent.has_to("ada@example.com")
-                    && sent
-                        .option::<laravel_mailers::mandrill::Template>()
-                        .unwrap()
-                        == Some(laravel_mailers::mandrill::Template::new("welcome"))
+                    && template.is_some_and(|template| {
+                        template.name() == "welcome" && template.variables()["name"] == "Ada"
+                    })
                     && sent.option::<Category>().unwrap() == Some(Category::new("onboarding"))
             });
             http.assert_nothing_sent();
         })
         .await;
+}
+
+/// The other test the README shows: with the HTTP client faked instead, the transport runs, with
+/// its checks, and the fake answers its request.
+#[cfg(feature = "mandrill")]
+#[tokio::test]
+async fn an_applications_tests_fake_the_http_client_to_run_the_transport() {
+    use laravel_mailers::mandrill;
+
+    common::app(&[("MAIL_MAILER", "mandrill")])
+        .scope(async || {
+            let http = client::fake().with(
+                "mandrillapp.com/*",
+                client::response()
+                    .json(json!([{ "email": "ada@example.com", "status": "sent", "_id": "1" }])),
+            );
+
+            let both = Message::new()
+                .text("Hi")
+                .with(mandrill::Template::new("welcome"));
+            let sent = mail::to("ada@example.com").send(both).await;
+            assert!(refused(&sent.unwrap_err()));
+            mail::to("ada@example.com")
+                .send(Message::new().with(mandrill::Template::new("welcome")))
+                .await
+                .unwrap();
+
+            http.assert_sent(|request| {
+                request.url().ends_with("/messages/send-template.json")
+                    && request.json::<Value>().unwrap()["template_name"] == "welcome"
+            });
+        })
+        .await;
+}
+
+/// Two applications, each on its own runtime, as parallel tests are: the second sends while the
+/// first's runtime sits idle, as a finished test's does. Connections pooled across applications
+/// would carry the second's requests on the first's runtime, which nothing drives, so they'd
+/// wait until the client gives up, or fail with "runtime dropped the dispatch task" once it's
+/// gone. Each application's mailers have connections of their own, as the framework's client.
+#[test]
+fn each_application_sends_on_connections_of_its_own() {
+    use std::time::Duration;
+
+    use laravel::Application;
+    use laravel::axum::Router;
+    use laravel::axum::http::Uri;
+    use laravel::axum::response::{IntoResponse, Json, Response};
+
+    // Each service's documented success, from a server of its own.
+    async fn service(uri: Uri) -> Response {
+        match uri.path() {
+            "/api/1.0/messages/send.json" => {
+                Json(json!([{ "email": "ada@example.com", "status": "sent", "_id": "md-1" }]))
+                    .into_response()
+            }
+            "/v3.1/send" => {
+                Json(json!({ "Messages": [{ "Status": "success", "To": [{ "MessageID": 1 }] }] }))
+                    .into_response()
+            }
+            "/v1/email" => (
+                laravel::axum::http::StatusCode::ACCEPTED,
+                [("x-message-id", "ms-1")],
+            )
+                .into_response(),
+            _ => Json(json!({ "success": true, "message_ids": ["mt-1"] })).into_response(),
+        }
+    }
+    let services = tokio::runtime::Runtime::new().unwrap();
+    let listener = services
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    services.spawn(async move {
+        laravel::axum::serve(listener, Router::new().fallback(service))
+            .await
+            .unwrap();
+    });
+
+    let application = || {
+        let origin = origin.clone();
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_envs(common::ENV.iter().copied())
+            .with_providers(|providers| {
+                providers.add(laravel_mailers::MailersServiceProvider::new());
+            })
+            .with_config(move |config, env| {
+                #[cfg(feature = "mandrill")]
+                config.mail.add_mailer(
+                    "mandrill",
+                    laravel_mailers::Mandrill::from_env(env).endpoint(&origin),
+                );
+                #[cfg(feature = "mailjet")]
+                config.mail.add_mailer(
+                    "mailjet",
+                    laravel_mailers::Mailjet::from_env(env).endpoint(&origin),
+                );
+                #[cfg(feature = "mailersend")]
+                config.mail.add_mailer(
+                    "mailersend",
+                    laravel_mailers::MailerSend::from_env(env).endpoint(&origin),
+                );
+                #[cfg(feature = "mailtrap")]
+                config.mail.add_mailer(
+                    "mailtrap",
+                    laravel_mailers::Mailtrap::from_env(env).endpoint(&origin),
+                );
+            })
+            .create()
+    };
+    let send_through_each_mailer = async || {
+        for mailer in mailers() {
+            let sent = mail::mailer(mailer)
+                .to("ada@example.com")
+                .send(Message::new().subject("Hi").text("Hello"));
+            tokio::time::timeout(Duration::from_secs(5), sent)
+                .await
+                .unwrap_or_else(|_| panic!("{mailer} waited on another application's runtime"))
+                .unwrap_or_else(|error| panic!("{mailer}: {error:#}"));
+        }
+        // Let the connections go back to their pool before this runtime stops being driven.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+
+    let (first, second) = (runtime(), runtime());
+    first.block_on(application().scope(send_through_each_mailer));
+    second.block_on(application().scope(send_through_each_mailer));
 }

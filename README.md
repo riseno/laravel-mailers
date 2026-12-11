@@ -2,9 +2,9 @@
 
 Mandrill, Mailjet, MailerSend and Mailtrap mail transports for
 [Laravel Rust](https://laravel.com/rust), over each service's HTTPS API: metadata, categories,
-tracking, templates and scheduling through the framework's own message API, and each service's
-webhooks verified, stored once, queued and dispatched as Laravel events, so bounces and complaints
-reach your application.
+tracking and templates through the framework's own message API, and each service's webhooks
+verified, stored once, queued and dispatched as Laravel events, so bounces and complaints reach
+your application.
 
 ## At a glance
 
@@ -14,7 +14,7 @@ reach your application.
 // .env:        MAIL_MAILER=mandrill and MANDRILL_API_KEY=md-...   (Mailjet: MAILJET_API_KEY, MAILJET_SECRET_KEY;
 //              MailerSend: MAILERSEND_API_KEY; Mailtrap: MAILTRAP_API_KEY, MAILTRAP_SANDBOX=true for a testing inbox)
 use laravel::event::{Event, listener};
-use laravel::mail::{self, Message};
+use laravel::{mail::{self, Message}, time::ToSpan};
 use laravel_mailers::{Bounced, Category, Tracking, mandrill};
 
 # async fn example() -> laravel::Result<()> {
@@ -28,6 +28,7 @@ let sent = mail::to("ada@example.com")
     .await?;
 println!("{:?}", sent.id());                    // the service's message ID
 let welcome = Message::new().with(mandrill::Template::new("welcome").variable("name", "Ada")); // mailjet::, mailersend::, mailtrap::
+mail::to("ada@example.com").queue(welcome).delay(1.day()).await?;   // later, through the queue
 # Ok(()) }
 // Webhooks: POST /laravel-mailers/{mandrill,mailjet,mailersend,mailtrap}, checked with MANDRILL_WEBHOOK_KEY,
 // MAILJET_WEBHOOK_SECRET, MAILERSEND_WEBHOOK_SECRET or MAILTRAP_WEBHOOK_SECRET, stored once, queued, and dispatched
@@ -46,11 +47,13 @@ and the errors.
 - [Mailjet](#mailjet)
 - [MailerSend](#mailersend)
 - [Mailtrap](#mailtrap)
+- [Send later](#send-later)
 - [Handle bounces and complaints](#handle-bounces-and-complaints)
 - [Send through a second account](#send-through-a-second-account)
 - [Errors and retries](#errors-and-retries)
 - [Run on many servers](#run-on-many-servers)
 - [Test your application](#test-your-application)
+- [Coming from Laravel PHP](#coming-from-laravel-php)
 - [What isn't supported yet](#what-isnt-supported-yet)
 
 ## Install
@@ -112,19 +115,6 @@ let message = Message::new()
     .with(Template::new("welcome").variable("first_name", "Ada"));
 ```
 
-**Schedule it.** Mandrill keeps the email until then, up to a year:
-
-```rust,no_run
-use laravel::mail::Message;
-use laravel::time::ToSpan;
-use laravel_mailers::mandrill::SendAt;
-
-# fn example() -> laravel::Result<()> {
-let tomorrow = laravel::now().checked_add(1.day())?.timestamp();
-let message = Message::new().subject("Your trial ends tomorrow").text("..").with(SendAt::new(tomorrow));
-# Ok(()) }
-```
-
 **Receive its webhooks.** In Settings → Webhooks, add `https://your-app.example/laravel-mailers/mandrill`
 for the events you want (Mandrill checks it with a `HEAD` request first), then copy its key:
 
@@ -169,8 +159,9 @@ let message = Message::new().with(Template::new(4_321_987).variable("first_name"
 auth password, which Mailjet sends in a header that isn't logged. In Account settings → Event
 notifications, set each event's URL to
 `https://mailjet:SECRET@your-app.example/laravel-mailers/mailjet` (any user name) and turn on
-"group events". Anyone with the secret can post events, so make it long and random, such as
-`openssl rand -hex 32`:
+"group events". Anyone with the secret can post events, so make it random and at least 32
+characters, such as `openssl rand -hex 32` gives; the application refuses to boot with a shorter
+one:
 
 ```ini
 MAILJET_WEBHOOK_SECRET=SECRET
@@ -196,20 +187,13 @@ mail::mailer("mailersend").to("ada@example.com").send(Message::new().subject("Hi
 # Ok(()) }
 ```
 
-**Use a template, and schedule it.** The variables go to every `To` recipient
-(`personalization`); MailerSend holds a scheduled email up to 72 hours:
+**Use a template.** The variables go to every `To` recipient (`personalization`):
 
 ```rust,no_run
 use laravel::mail::Message;
-use laravel::time::ToSpan;
-use laravel_mailers::mailersend::{SendAt, Template};
+use laravel_mailers::mailersend::Template;
 
-# fn example() -> laravel::Result<()> {
-let tonight = laravel::now().checked_add(8.hours())?.timestamp();
-let message = Message::new()
-    .with(Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada"))
-    .with(SendAt::new(tonight));
-# Ok(()) }
+let message = Message::new().with(Template::new("z86org8kz1zl4j7w").variable("first_name", "Ada"));
 ```
 
 **Receive its webhooks.** In Domains → your domain → Webhooks, add
@@ -241,13 +225,16 @@ mail::mailer("mailtrap").to("ada@example.com").send(Message::new().subject("Hi")
 ```
 
 **Send to a testing inbox.** On staging, send into a Mailtrap sandbox instead; its ID is the
-number in the inbox's URL. A sandbox without an inbox, and an inbox without
-`MAILTRAP_SANDBOX=true`, fail rather than send for real (`MAILTRAP_SANDBOX=false` sends for real):
+number in the inbox's URL:
 
 ```ini
 MAILTRAP_SANDBOX=true
 MAILTRAP_INBOX_ID=2345678
 ```
+
+`MAILTRAP_SANDBOX=true` sends to the inbox, and fails without one; `MAILTRAP_SANDBOX=false` sends
+for real, whatever the inbox. An inbox without `MAILTRAP_SANDBOX` fails to send rather than guess
+which you meant.
 
 **Use a template.** It supplies the subject and the body, so the message sets neither:
 
@@ -264,6 +251,23 @@ let message = Message::new()
 
 ```ini
 MAILTRAP_WEBHOOK_SECRET=...
+```
+
+## Send later
+
+Queue the email with a `delay`, a span such as `1.day()` or a timestamp. A queue worker sends it
+then, through any of the four mailers:
+
+```rust,no_run
+use laravel::mail::{self, Message};
+use laravel::time::ToSpan;
+
+# async fn example() -> laravel::Result<()> {
+mail::to("ada@example.com")
+    .queue(Message::new().subject("Your trial ends tomorrow").text("..."))
+    .delay(1.day())
+    .await?;
+# Ok(()) }
 ```
 
 ## Handle bounces and complaints
@@ -318,6 +322,11 @@ fn mail(env: &Env) -> Mail {
 
 Each service has one webhook route and secret, which a second account of the same service shares.
 
+A mailer you define under a provider's name, such as `mandrill`, replaces the provider's, as your
+config runs after it. That's how to send the provider's mailers through a proxy, or to a test's
+own server: `mail.add_mailer("mandrill", Mandrill::from_env(env).endpoint("http://127.0.0.1:8025"))`.
+Every mailer's `endpoint` is the service's origin, such as `https://mandrillapp.com`.
+
 ## Errors and retries
 
 A service's error becomes the framework's `Rejection`, the error Resend's transport returns, with
@@ -330,6 +339,9 @@ retry, with what to change. So does a URL attachment on an internal address: the
 download URL attachments from public addresses only, so a URL a user gives can't reach your own
 network; attach those files with `Attachment::from_storage`, `from_path` or `from_bytes`.
 
+`laravel_mailers::refused(&error)` tells the two apart in your code: it's true when sending the
+email again can't deliver it.
+
 Keys never appear in an error, a log line or `Debug`, even when a proxy answers with the request
 repeated: its body is then left out of the error.
 
@@ -340,13 +352,14 @@ event stands in), and the queued `ProcessWebhook` marks each processed in the tr
 dispatches its Laravel event. A retried delivery, two servers that receive it at once, and two
 workers all dispatch it once. `mailers:prune` runs daily on one server and deletes processed
 events after `MAILERS_WEBHOOK_RETENTION_DAYS` (7), longer than any service retries (MailerSend,
-the longest, for about three days). An event older than that is left out: no service signs a
-time, so it could only be a captured delivery replayed after its events were pruned.
+the longest, for three days), so the application refuses to start with less than 4. An event
+older than that is left out: no service signs a time, so it could only be a captured delivery
+replayed after its events were pruned.
 
 ## Test your application
 
 The framework's `mail::fake()` records email before any transport, so your tests need no keys and
-reach no service. The recorded email has the options on it:
+reach no service. The recorded email has the options on it, which have getters:
 
 ```rust,no_run
 use laravel::mail::{self, Message};
@@ -356,15 +369,53 @@ use laravel_mailers::{Category, mandrill};
 let mail = mail::fake();
 // ... the code under test sends the welcome email ...
 mail.assert_sent_where::<Message>(|sent| {
+    let template = sent.option::<mandrill::Template>().unwrap();
     sent.has_to("ada@example.com")
-        && sent.option::<mandrill::Template>().unwrap() == Some(mandrill::Template::new("welcome"))
+        && template.is_some_and(|template| template.name() == "welcome" && template.variables()["name"] == "Ada")
         && sent.option::<Category>().unwrap() == Some(Category::new("onboarding"))
 });
 # Ok(()) }
 ```
 
-To test a listener, dispatch the event yourself, or post a signed delivery to the webhook as this
-crate's `tests/webhooks.rs` does.
+As no transport runs, neither do its checks: a template with a body, two reply-to addresses for
+Mailjet or an internal URL attachment pass under the fake, and it doesn't record which mailer
+sent the email. To test those, fake the HTTP client instead, which answers the transport:
+
+```rust,no_run
+use laravel::http::client;
+use serde_json::json;
+
+# async fn example() -> laravel::Result<()> {
+let http = client::fake().with("mandrillapp.com/*", client::response().json(json!([{ "email": "ada@example.com", "status": "sent", "_id": "1" }])));
+// ... the code under test sends the welcome email ...
+http.assert_sent(|request| request.url().ends_with("/messages/send-template.json"));
+# Ok(()) }
+```
+
+To test your listeners, post a delivery signed as its service signs it, with your application's
+secret. Date its events within `MAILERS_WEBHOOK_RETENTION_DAYS`, or they're left out as replays:
+
+```rust,no_run
+use laravel_mailers::{Service, testing};
+use serde_json::json;
+
+# async fn test(app: laravel::Application) {
+let now = laravel::now().timestamp().as_second();
+let bounce = json!({ "events": [{ "event": "bounce", "event_id": "b-1", "message_id": "m-1", "email": "ada@example.com", "timestamp": now }] });
+testing::webhook(&app, Service::Mailtrap, bounce).await.assert_ok();
+# }
+```
+
+## Coming from Laravel PHP
+
+| Laravel PHP | Here |
+| --- | --- |
+| `MAIL_MAILER=mandrill`, `MANDRILL_SECRET` (therobfonz/laravel-mandrill-driver) | The same |
+| `MAILJET_APIKEY`, `MAILJET_APISECRET` (mailjet/laravel-mailjet) | The same |
+| `MAILTRAP_HOST=sandbox.api.mailtrap.io` (railsware/mailtrap-php) | `MAILTRAP_SANDBOX=true` |
+| `new Envelope(metadata: [..])` | `.tag(name, value)` on the message |
+| `new Envelope(tags: [..])` | One `Category`, as Mailjet and Mailtrap take one |
+| `Mail::to(..)->later($when, ..)` | `mail::to(..).queue(..).delay(..)` |
 
 ## What isn't supported yet
 

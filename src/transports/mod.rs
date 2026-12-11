@@ -24,7 +24,7 @@ pub mod mandrill;
 mod options;
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -39,28 +39,6 @@ use url::{Host, Url};
 
 pub use options::{Category, Tracking};
 
-/// The client the framework's own transports use: no redirects, so a key only reaches the
-/// service, and no retries of its own, so a queued email's tries are the only ones.
-pub(crate) static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
-
-/// The client that downloads URL attachments. It connects only to public addresses and follows
-/// at most 5 redirects, each to HTTPS and checked the same way, so an attachment's URL can't
-/// reach the application's own network, such as a cloud's metadata address, and mail what it
-/// finds there. It ignores `HTTPS_PROXY`, as a proxy would resolve the host instead.
-static DOWNLOADS: LazyLock<Client> = LazyLock::new(|| {
-    Client::new().configure_transport(|transport| {
-        transport
-            .no_proxy()
-            .dns_resolver(Arc::new(PublicResolver))
-            .redirect(redirect::Policy::custom(|attempt| {
-                match follows(attempt.url(), attempt.previous().len()) {
-                    Ok(()) => attempt.follow(),
-                    Err(blocked) => attempt.error(blocked),
-                }
-            }))
-    })
-});
-
 /// An attachment as the services take one.
 pub(crate) struct File {
     pub(crate) name: String,
@@ -74,83 +52,125 @@ pub(crate) struct File {
 /// The most an email's attachments hold together, the framework's limit.
 const ATTACHMENTS_LIMIT: usize = 25 * 1024 * 1024;
 
-/// The email's attachments and inline images. Without HTML nothing shows an inline image, so it
-/// goes as an attachment, as `Email::to_mime` does it.
-pub(crate) async fn files(email: &Email) -> laravel::Result<Vec<File>> {
-    let mut files = Vec::with_capacity(email.attachments().len());
-    let mut remaining = ATTACHMENTS_LIMIT;
-    for attachment in email.attachments() {
-        // None of the four services fetches a URL itself, so a URL attachment is downloaded
-        // here, within what's left of the email's 25 MiB.
-        let bytes = match attachment.url() {
-            Some(url) => download(url, attachment.file_name(), remaining).await?,
-            None => attachment.bytes().await?,
-        };
-        remaining = remaining
-            .checked_sub(bytes.len())
-            .ok_or_else(|| too_large(attachment.file_name()))?;
-        let content = STANDARD.encode(bytes);
-        files.push(File {
-            name: attachment.file_name().to_owned(),
-            mime: attachment.mime_type().to_owned(),
-            content_id: attachment
-                .content_id()
-                .filter(|_| email.html().is_some())
-                .map(str::to_owned),
-            content,
-        });
+/// The HTTP clients of one mailer of one application, as the framework has a client for each
+/// application: a pooled connection belongs to the runtime that opened it, so connections shared
+/// between applications, such as parallel tests', would carry one's requests on another's
+/// runtime, and wait on it or fail once it's gone.
+pub(crate) struct Clients {
+    /// The client the framework's own transports use: no redirects, so a key only reaches the
+    /// service, and no retries of its own, so a queued email's tries are the only ones.
+    pub(crate) api: Client,
+    /// The client that downloads URL attachments. It connects only to public addresses and
+    /// follows at most 5 redirects, each to HTTPS and checked the same way, so an attachment's
+    /// URL can't reach the application's own network, such as a cloud's metadata address, and
+    /// mail what it finds there. It ignores `HTTPS_PROXY`, as a proxy would resolve the host
+    /// instead.
+    downloads: Client,
+}
+
+impl Clients {
+    pub(crate) fn new() -> Self {
+        Self {
+            api: Client::for_provider(),
+            downloads: Client::new().configure_transport(|transport| {
+                transport
+                    .no_proxy()
+                    .dns_resolver(Arc::new(PublicResolver))
+                    .redirect(redirect::Policy::custom(|attempt| {
+                        match follows(attempt.url(), attempt.previous().len()) {
+                            Ok(()) => attempt.follow(),
+                            Err(blocked) => attempt.error(blocked),
+                        }
+                    }))
+            }),
+        }
     }
 
-    Ok(files)
+    /// The email's attachments and inline images. Without HTML nothing shows an inline image,
+    /// so it goes as an attachment, as `Email::to_mime` does it.
+    pub(crate) async fn files(&self, email: &Email) -> laravel::Result<Vec<File>> {
+        let mut files = Vec::with_capacity(email.attachments().len());
+        let mut remaining = ATTACHMENTS_LIMIT;
+        for attachment in email.attachments() {
+            // None of the four services fetches a URL itself, so a URL attachment is downloaded
+            // here, within what's left of the email's 25 MiB.
+            let bytes = match attachment.url() {
+                Some(url) => {
+                    self.download(url, attachment.file_name(), remaining)
+                        .await?
+                }
+                None => attachment.bytes().await?,
+            };
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| too_large(attachment.file_name()))?;
+            let content = STANDARD.encode(bytes);
+            files.push(File {
+                name: attachment.file_name().to_owned(),
+                mime: attachment.mime_type().to_owned(),
+                content_id: attachment
+                    .content_id()
+                    .filter(|_| email.html().is_some())
+                    .map(str::to_owned),
+                content,
+            });
+        }
+
+        Ok(files)
+    }
+
+    /// Downloads a URL attachment from a public address, stopping past `limit` bytes. Errors
+    /// name the file, not the URL, whose query can hold a signature.
+    async fn download(&self, url: &str, name: &str, limit: usize) -> laravel::Result<Bytes> {
+        let refusal = |blocked: &Blocked| {
+            refused(format!(
+                "the attachment `{name}` can't be downloaded: {blocked}"
+            ))
+        };
+        // The resolver doesn't see an IP address, so the URL's own is checked here.
+        if let Err(blocked) = Url::parse(url).map_or(Ok(()), |url| follows(&url, 0)) {
+            return Err(refusal(&blocked));
+        }
+        let response = self
+            .downloads
+            .get(url)
+            .ensure_successful()
+            .stream()
+            .await
+            .map_err(|error| match blocked(&error) {
+                Some(blocked) => refusal(blocked),
+                None => laravel::Error::from(error)
+                    .context(format!("couldn't download the attachment `{name}`")),
+            })?;
+        let declared = response
+            .header("content-length")
+            .and_then(|length| length.parse::<usize>().ok());
+        if declared.is_some_and(|length| length > limit) {
+            return Err(too_large(name));
+        }
+
+        let mut contents = Vec::new();
+        let mut chunks = response.chunks();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            if contents.len() + chunk.len() > limit {
+                return Err(too_large(name));
+            }
+            contents.extend_from_slice(&chunk);
+        }
+
+        Ok(contents.into())
+    }
 }
 
 fn too_large(name: &str) -> laravel::Error {
     refused(format!(
-        "the attachment `{name}` would take the email's attachments over 25 MiB"
+        "the attachment `{name}` would take the email's attachments over 25 MiB: link to the file in the email instead"
     ))
 }
 
-/// Downloads a URL attachment from a public address, stopping past `limit` bytes. Errors name
-/// the file, not the URL, whose query can hold a signature.
-async fn download(url: &str, name: &str, limit: usize) -> laravel::Result<Bytes> {
-    let refusal = |blocked: &Blocked| {
-        refused(format!(
-            "the attachment `{name}` can't be downloaded: {blocked}. Attach a file from your own network with `Attachment::from_storage`, `from_path` or `from_bytes`"
-        ))
-    };
-    // The resolver doesn't see an IP address, so the URL's own is checked here.
-    if let Err(blocked) = Url::parse(url).map_or(Ok(()), |url| follows(&url, 0)) {
-        return Err(refusal(&blocked));
-    }
-    let response = DOWNLOADS
-        .get(url)
-        .ensure_successful()
-        .stream()
-        .await
-        .map_err(|error| match blocked(&error) {
-            Some(blocked) => refusal(blocked),
-            None => laravel::Error::from(error)
-                .context(format!("couldn't download the attachment `{name}`")),
-        })?;
-    let declared = response
-        .header("content-length")
-        .and_then(|length| length.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > limit) {
-        return Err(too_large(name));
-    }
-
-    let mut contents = Vec::new();
-    let mut chunks = response.chunks();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk?;
-        if contents.len() + chunk.len() > limit {
-            return Err(too_large(name));
-        }
-        contents.extend_from_slice(&chunk);
-    }
-
-    Ok(contents.into())
-}
+/// What to do instead of attaching a URL on the application's own network.
+const FROM_YOUR_NETWORK: &str = "attach a file from your own network with `Attachment::from_storage`, `from_path` or `from_bytes`";
 
 /// Why an attachment's URL isn't downloaded.
 #[derive(Debug, thiserror::Error)]
@@ -174,10 +194,16 @@ fn blocked(error: &client::Error) -> Option<&Blocked> {
 /// if it's public. A host name is checked as it resolves.
 fn follows(url: &Url, redirects: usize) -> Result<(), Blocked> {
     if redirects > 5 {
-        return Err(Blocked("it redirects more than 5 times".into()));
+        return Err(Blocked(
+            "it redirects more than 5 times: attach it from the URL it ends at".into(),
+        ));
     }
+    // The framework refuses an attachment's own URL unless it's HTTPS, so this is a redirect's.
     if url.scheme() != "https" {
-        return Err(Blocked("it redirects to a URL that isn't HTTPS".into()));
+        return Err(Blocked(
+            "it redirects to a URL that isn't HTTPS: attach it from a URL that stays on HTTPS"
+                .into(),
+        ));
     }
     let ip = match url.host() {
         Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
@@ -185,7 +211,9 @@ fn follows(url: &Url, redirects: usize) -> Result<(), Blocked> {
         _ => return Ok(()),
     };
     if !public(ip) {
-        return Err(Blocked(format!("{ip} isn't a public address")));
+        return Err(Blocked(format!(
+            "{ip} isn't a public address: {FROM_YOUR_NETWORK}"
+        )));
     }
 
     Ok(())
@@ -208,7 +236,7 @@ async fn public_addresses(
     if let Some(address) = addresses.iter().find(|address| !public(address.ip())) {
         let ip = address.ip();
         return Err(Box::new(Blocked(format!(
-            "{host} resolves to {ip}, which isn't a public address"
+            "{host} resolves to {ip}, which isn't a public address: {FROM_YOUR_NETWORK}"
         ))));
     }
 
@@ -315,7 +343,7 @@ pub(crate) fn category(email: &Email) -> laravel::Result<Option<Category>> {
         && name.chars().any(|c| c.is_control() && c != '\t')
     {
         return Err(refused(format!(
-            "the category `{}` can't contain line breaks or control characters",
+            "the category `{}` can't contain line breaks or control characters: remove them",
             name.escape_debug()
         )));
     }
@@ -342,7 +370,7 @@ pub(crate) fn one_reply_to<'a>(
 pub(crate) fn template_only(email: &Email, service: &str) -> laravel::Result<()> {
     if email.html().is_some() || email.text().is_some() {
         return Err(refused(format!(
-            "a {service} template supplies the email's body, so the message can't set `html`, `text` or `view`"
+            "a {service} template supplies the email's body, so the message can't set `html`, `text` or `view`: remove them, or the template"
         )));
     }
 
@@ -468,9 +496,20 @@ mod tests {
 
         assert!(follows("https://cdn.example.com/a.pdf", 5).is_ok());
         assert!(follows("https://93.184.215.14/a.pdf", 1).is_ok());
-        assert!(follows("https://cdn.example.com/a.pdf", 6).is_err());
-        assert!(follows("http://cdn.example.com/a.pdf", 1).is_err());
-        assert!(follows("https://169.254.169.254/latest/meta-data/", 1).is_err());
+        // Each refusal says what to do instead: only an internal address calls for a local file.
+        let refusal = |url: &str, redirects| follows(url, redirects).unwrap_err().to_string();
+        assert_eq!(
+            refusal("https://cdn.example.com/a.pdf", 6),
+            "it redirects more than 5 times: attach it from the URL it ends at"
+        );
+        assert_eq!(
+            refusal("http://cdn.example.com/a.pdf", 1),
+            "it redirects to a URL that isn't HTTPS: attach it from a URL that stays on HTTPS"
+        );
+        assert!(
+            refusal("https://169.254.169.254/latest/meta-data/", 1)
+                .ends_with("isn't a public address: attach a file from your own network with `Attachment::from_storage`, `from_path` or `from_bytes`")
+        );
         assert!(follows("https://[::1]/", 1).is_err());
     }
 

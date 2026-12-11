@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, address, addresses, category, files, headers, metadata, one_reply_to, refused,
-    rejection, screened, template_only,
+    Clients, address, addresses, category, headers, metadata, one_reply_to, refused, rejection,
+    screened, template_only,
 };
+use crate::config::MAILTRAP_SANDBOX_ORIGIN;
 use crate::{Error, Mailtrap};
 
 /// A Mailtrap template that supplies the email's subject and body, with its variables
@@ -61,6 +62,28 @@ impl Template {
         self.variables.insert(name.into(), value.into());
         self
     }
+
+    /// The template's UUID.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailtrap::Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96");
+    /// assert_eq!(template.uuid(), "b81aabcd-1a1e-41cf-91b6-eca0254b3d96");
+    /// ```
+    #[must_use]
+    pub fn uuid(&self) -> &str {
+        &self.uuid
+    }
+
+    /// The variables, by name.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailtrap::Template::new("b81aabcd-1a1e-41cf-91b6-eca0254b3d96").variable("first_name", "Ada");
+    /// assert_eq!(template.variables()["first_name"], "Ada");
+    /// ```
+    #[must_use]
+    pub const fn variables(&self) -> &Map<String, Value> {
+        &self.variables
+    }
 }
 
 impl TransportOption for Template {
@@ -71,6 +94,7 @@ impl TransportOption for Template {
 pub(crate) struct MailtrapTransport {
     mailer: String,
     settings: Mailtrap,
+    clients: Clients,
 }
 
 impl MailtrapTransport {
@@ -78,19 +102,13 @@ impl MailtrapTransport {
         Self {
             mailer: mailer.to_owned(),
             settings,
+            clients: Clients::new(),
         }
     }
 
     /// The URL to send to: the sandbox inbox's, or the sending API's.
     fn url(&self) -> laravel::Result<String> {
-        let endpoint = |default: &str| {
-            self.settings
-                .endpoint
-                .as_deref()
-                .unwrap_or(default)
-                .trim_end_matches('/')
-                .to_owned()
-        };
+        let endpoint = self.settings.endpoint.trim_end_matches('/');
         if !self.settings.sandbox {
             // An inbox means the sandbox was meant, so it never sends for real.
             if self.settings.inbox_id.is_some() {
@@ -100,10 +118,7 @@ impl MailtrapTransport {
                 }
                 .into());
             }
-            return Ok(format!(
-                "{}/api/send",
-                endpoint("https://send.api.mailtrap.io")
-            ));
+            return Ok(format!("{endpoint}/api/send"));
         }
         let Some(inbox) = self.settings.inbox_id else {
             return Err(Error::NotConfigured {
@@ -112,9 +127,8 @@ impl MailtrapTransport {
             }
             .into());
         };
-        let endpoint = endpoint("https://sandbox.api.mailtrap.io");
         // A sandbox never sends for real, even with the sending streams' origin by mistake.
-        let sending = url::Url::parse(&endpoint).is_ok_and(|url| {
+        let sending = url::Url::parse(endpoint).is_ok_and(|url| {
             matches!(
                 url.host_str(),
                 Some("send.api.mailtrap.io" | "bulk.api.mailtrap.io")
@@ -122,7 +136,7 @@ impl MailtrapTransport {
         });
         if sending {
             return Err(refused(format!(
-                "the `{}` mailer sends to a sandbox, so its endpoint can't be the sending API's {endpoint}",
+                "the `{}` mailer sends to a sandbox, so its endpoint can't be the sending API's {endpoint}: remove its `endpoint`, or set it to {MAILTRAP_SANDBOX_ORIGIN}",
                 self.mailer
             )));
         }
@@ -135,9 +149,11 @@ impl Transport for MailtrapTransport {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         super::require(&self.settings.key, &self.mailer, "MAILTRAP_API_KEY")?;
         let url = self.url()?;
-        let body = payload(email).await?;
+        let body = payload(email, &self.clients).await?;
 
-        let response = CLIENT
+        let response = self
+            .clients
+            .api
             .post(url)
             .token(&self.settings.key)
             .json(body)
@@ -177,7 +193,7 @@ impl Transport for MailtrapTransport {
     }
 }
 
-async fn payload(email: &Email) -> laravel::Result<Value> {
+async fn payload(email: &Email, clients: &Clients) -> laravel::Result<Value> {
     let mut body = json!({
         "from": address(email.from()),
         "to": addresses(email.to()),
@@ -210,7 +226,7 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
     }
 
     let mut attachments = Vec::new();
-    for file in files(email).await? {
+    for file in clients.files(email).await? {
         let mut entry =
             json!({ "content": file.content, "filename": file.name, "type": file.mime });
         match file.content_id {
@@ -230,7 +246,7 @@ async fn payload(email: &Email) -> laravel::Result<Value> {
         template_only(email, "Mailtrap")?;
         if !email.subject().is_empty() {
             return Err(refused(
-                "a Mailtrap template supplies the email's subject, so the message can't set `subject`".to_owned(),
+                "a Mailtrap template supplies the email's subject, so the message can't set `subject`: remove it".to_owned(),
             ));
         }
         fields.insert("template_uuid".into(), template.uuid.into());
@@ -268,7 +284,26 @@ mod tests {
             "https://BULK.api.mailtrap.io/",
         ] {
             let error = url(Mailtrap::new("token").sandbox(42).endpoint(sending)).unwrap_err();
-            assert!(error.to_string().contains("sandbox"), "{error}");
+            assert!(
+                error.to_string().contains(
+                    "remove its `endpoint`, or set it to https://sandbox.api.mailtrap.io"
+                ),
+                "{error}"
+            );
         }
+        // An origin set before the sandbox stays, whichever it is.
+        assert_eq!(
+            url(Mailtrap::new("token")
+                .endpoint("https://mailtrap.proxy.test")
+                .sandbox(42))
+            .unwrap(),
+            "https://mailtrap.proxy.test/api/send/42"
+        );
+        assert!(
+            url(Mailtrap::new("token")
+                .endpoint("https://bulk.api.mailtrap.io")
+                .sandbox(42))
+            .is_err()
+        );
     }
 }

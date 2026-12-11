@@ -4,10 +4,10 @@
 
 - The `mandrill`, `mailjet`, `mailersend` and `mailtrap` features, each a mailer named after the
   service, configured from its key in the environment: every email field, the framework's tags as
-  metadata, `Category`, `Tracking`, each service's `Template`, and `SendAt` for Mandrill and
-  MailerSend. Mailtrap sends to a sandbox inbox with `MAILTRAP_SANDBOX` and `MAILTRAP_INBOX_ID`,
-  and never sends for real with `MAILTRAP_SANDBOX=true`, or with an inbox and no
-  `MAILTRAP_SANDBOX`.
+  metadata, `Category`, `Tracking` and each service's `Template`, with getters. Mailtrap sends to
+  a sandbox inbox with `MAILTRAP_SANDBOX=true` and `MAILTRAP_INBOX_ID`, and never sends for real
+  with `MAILTRAP_SANDBOX=true`, or with an inbox and no `MAILTRAP_SANDBOX`;
+  `MAILTRAP_SANDBOX=false` sends for real. The queue's `delay` sends later through any of them.
 - URL attachments are downloaded from public addresses only, within the email's 25 MiB.
 - The services' errors are the framework's `Rejection`, so queued email retries rate limits and
   outages and stops at refusals.
@@ -18,3 +18,15 @@
   `MAILERS_WEBHOOK_RETENTION_DAYS` is left out as a replay, and a body is read only once its
   service, secret and credentials check out. Mailjet's secret is its basic auth password, never
   part of the path.
+- Each application's mailers have HTTP connections of their own, as the framework's client, so
+  applications in parallel tests no longer wait on or fail with another's runtime ("runtime
+  dropped the dispatch task").
+- Every mailer's `endpoint` is the service's origin, a `String`: Mandrill's is
+  `https://mandrillapp.com`, and Mailtrap's follows the sandbox unless set.
+- The application refuses to start with `MAILERS_WEBHOOK_RETENTION_DAYS` under 4, which would
+  drop the services' retries (0 dropped every event), or a `MANDRILL_WEBHOOK_URL` that isn't a
+  URL, and to boot with a `MAILJET_WEBHOOK_SECRET` under 32 characters.
+- `laravel_mailers::refused(&error)` tells a refusal from a failure worth retrying, and
+  `laravel_mailers::testing::webhook` signs a test's webhook delivery as each service does.
+- Each refusal says what to do next, such as linking to an attachment over 25 MiB, or setting
+  `MAILTRAP_SANDBOX` to `true` or `false`.

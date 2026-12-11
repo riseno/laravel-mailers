@@ -29,17 +29,13 @@ pub(crate) async fn receive(
     let fields: Vec<(String, String)> = url::form_urlencoded::parse(&delivery.body)
         .into_owned()
         .collect();
-    // APP_URL's, not the request's host, which the client names.
-    let url = config.mandrill_webhook_url.clone().unwrap_or_else(|| {
-        let path = format!("{}/mandrill", config.webhook_path.trim_matches('/'));
-        format!(
-            "{}/{}",
-            laravel::config().app.url.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        )
-    });
     let signature = delivery.header("x-mandrill-signature").unwrap_or_default();
-    if !signed(key, &url, &fields, signature) {
+    if !signed(
+        key,
+        &url(config, &laravel::config().app.url),
+        &fields,
+        signature,
+    ) {
         return Err(rejected(
             "mandrill",
             "the X-Mandrill-Signature doesn't match: check MANDRILL_WEBHOOK_KEY, and set MANDRILL_WEBHOOK_URL to the URL Mandrill has when it isn't APP_URL's",
@@ -56,22 +52,52 @@ pub(crate) async fn receive(
     Ok(events.iter().filter_map(activity).collect())
 }
 
+/// The URL Mandrill signs: `MANDRILL_WEBHOOK_URL`, or `APP_URL`'s and the route's, never the
+/// request's host, which the client names.
+pub(crate) fn url(config: &MailersConfig, app_url: &str) -> String {
+    config.mandrill_webhook_url.clone().unwrap_or_else(|| {
+        let path = format!("{}/mandrill", config.webhook_path.trim_matches('/'));
+        format!(
+            "{}/{}",
+            app_url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
+    })
+}
+
 /// Whether `signature` is the base64 HMAC-SHA1 of the webhook's URL followed by each field's
 /// name and value, sorted by name, keyed with the webhook's key.
 fn signed(key: &str, url: &str, fields: &[(String, String)], signature: &str) -> bool {
     let Ok(tag) = STANDARD.decode(signature.trim()) else {
         return false;
     };
+
+    hmac::verify(&hmac_key(key), signed_text(url, fields).as_bytes(), &tag).is_ok()
+}
+
+/// The signature Mandrill gives a delivery of these fields to `url`.
+pub(crate) fn sign(key: &str, url: &str, fields: &[(String, String)]) -> String {
+    STANDARD.encode(hmac::sign(
+        &hmac_key(key),
+        signed_text(url, fields).as_bytes(),
+    ))
+}
+
+fn hmac_key(key: &str) -> hmac::Key {
+    hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes())
+}
+
+/// The URL, then each field's name and value, sorted by name.
+fn signed_text(url: &str, fields: &[(String, String)]) -> String {
     let mut sorted: Vec<&(String, String)> = fields.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut data = url.to_owned();
+    let mut text = url.to_owned();
     for (name, value) in sorted {
-        data.push_str(name);
-        data.push_str(value);
+        text.push_str(name);
+        text.push_str(value);
     }
-    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
 
-    hmac::verify(&key, data.as_bytes(), &tag).is_ok()
+    text
 }
 
 /// A message event as an activity; `send`, sync and inbound events aren't one.
@@ -142,7 +168,7 @@ mod tests {
 
     /// Signs as Mandrill's documentation does, the PHP example in "Authenticating webhook
     /// requests".
-    fn sign(key: &str, url: &str, events: &str) -> String {
+    fn documented_signature(key: &str, url: &str, events: &str) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key.as_bytes());
         STANDARD.encode(hmac::sign(
             &key,
@@ -154,8 +180,9 @@ mod tests {
     fn a_delivery_signed_with_the_key_and_url_is_accepted() {
         let events = r#"[{"event":"open"}]"#;
         let fields = vec![("mandrill_events".to_owned(), events.to_owned())];
-        let signature = sign("webhook-key", URL, events);
+        let signature = documented_signature("webhook-key", URL, events);
 
+        assert_eq!(sign("webhook-key", URL, &fields), signature);
         assert!(signed("webhook-key", URL, &fields, &signature));
         assert!(!signed("another-key", URL, &fields, &signature));
         assert!(!signed(

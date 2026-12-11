@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CLIENT, Tracking, category, files, headers, metadata, one_reply_to, refused, rejection,
-    screened, template_only,
+    Clients, Tracking, category, headers, metadata, one_reply_to, refused, rejection, screened,
+    template_only,
 };
 use crate::Mailjet;
 
@@ -65,6 +65,27 @@ impl Template {
         self.variables.insert(name.into(), value.into());
         self
     }
+
+    /// The template's ID.
+    ///
+    /// ```
+    /// assert_eq!(laravel_mailers::mailjet::Template::new(4_321_987).id(), 4_321_987);
+    /// ```
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The variables, by name.
+    ///
+    /// ```
+    /// let template = laravel_mailers::mailjet::Template::new(4_321_987).variable("first_name", "Ada");
+    /// assert_eq!(template.variables()["first_name"], "Ada");
+    /// ```
+    #[must_use]
+    pub const fn variables(&self) -> &Map<String, Value> {
+        &self.variables
+    }
 }
 
 impl TransportOption for Template {
@@ -75,6 +96,7 @@ impl TransportOption for Template {
 pub(crate) struct MailjetTransport {
     mailer: String,
     settings: Mailjet,
+    clients: Clients,
 }
 
 impl MailjetTransport {
@@ -82,6 +104,7 @@ impl MailjetTransport {
         Self {
             mailer: mailer.to_owned(),
             settings,
+            clients: Clients::new(),
         }
     }
 }
@@ -90,9 +113,11 @@ impl Transport for MailjetTransport {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         super::require(&self.settings.key, &self.mailer, "MAILJET_API_KEY")?;
         super::require(&self.settings.secret, &self.mailer, "MAILJET_SECRET_KEY")?;
-        let body = json!({ "Messages": [message(email).await?] });
+        let body = json!({ "Messages": [message(email, &self.clients).await?] });
 
-        let response = CLIENT
+        let response = self
+            .clients
+            .api
             .post(format!(
                 "{}/v3.1/send",
                 self.settings.endpoint.trim_end_matches('/')
@@ -140,7 +165,7 @@ fn address(address: &laravel::mail::Address) -> Value {
     entry
 }
 
-async fn message(email: &Email) -> laravel::Result<Value> {
+async fn message(email: &Email, clients: &Clients) -> laravel::Result<Value> {
     let list = |addresses: &[laravel::mail::Address]| -> Vec<Value> {
         addresses.iter().map(address).collect()
     };
@@ -192,7 +217,7 @@ async fn message(email: &Email) -> laravel::Result<Value> {
     }
 
     let (mut attachments, mut inline) = (Vec::new(), Vec::new());
-    for file in files(email).await? {
+    for file in clients.files(email).await? {
         let mut entry = json!({ "ContentType": file.mime, "Filename": file.name, "Base64Content": file.content });
         match file.content_id {
             Some(content_id) => {

@@ -1,6 +1,6 @@
 use laravel::axum::http::Method;
 use laravel::config::{Config, Env};
-use laravel::container::Registrar;
+use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::LimitBody;
 
@@ -119,5 +119,9 @@ impl ServiceProvider for MailersServiceProvider {
             .daily()
             .on_one_runner();
         app.discover(env!("CARGO_CRATE_NAME"));
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        app.config().section::<MailersConfig>().check()
     }
 }

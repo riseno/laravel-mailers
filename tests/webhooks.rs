@@ -518,3 +518,68 @@ mod mailtrap {
         assert_eq!(cluster.stored().await, 0);
     }
 }
+
+/// An application's own webhook test, as the README shows: `testing::webhook` signs each
+/// service's documented delivery with the application's secret, as the service would.
+#[tokio::test]
+async fn testing_webhook_signs_a_delivery_as_its_service_does() {
+    use laravel_mailers::{Service, testing};
+
+    let cluster = cluster(1).await;
+    let deliveries = [
+        #[cfg(feature = "mandrill")]
+        (Service::Mandrill, json_fixture("mandrill/events.json")),
+        #[cfg(feature = "mailjet")]
+        (Service::Mailjet, json_fixture("mailjet/events.json")),
+        #[cfg(feature = "mailersend")]
+        (
+            Service::MailerSend,
+            json_fixture("mailersend/events.json")["activity.hard_bounced"].clone(),
+        ),
+        #[cfg(feature = "mailtrap")]
+        (Service::Mailtrap, json_fixture("mailtrap/events.json")),
+    ];
+    for (service, payload) in deliveries {
+        let stored = cluster.stored().await;
+
+        testing::webhook(cluster.app(), service, payload)
+            .await
+            .assert_ok();
+        assert!(cluster.stored().await > stored, "{service}");
+    }
+}
+
+/// Settings that would drop the services' retries, or let anyone guess the way in, stop the
+/// application with what to set, and never show a secret.
+#[tokio::test]
+async fn unsafe_webhook_settings_stop_the_application() {
+    let error = common::builder(&[("MAILERS_WEBHOOK_RETENTION_DAYS", "0")])
+        .try_create()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("`MAILERS_WEBHOOK_RETENTION_DAYS` is set to `0`, which is invalid: keep events at least 4 days"),
+        "{error}"
+    );
+    #[cfg(feature = "mandrill")]
+    {
+        let error = common::builder(&[("MANDRILL_WEBHOOK_URL", "not a url")])
+            .try_create()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exactly as Mandrill has it"), "{error}");
+    }
+    #[cfg(feature = "mailjet")]
+    {
+        let error = common::app(&[("MAILJET_WEBHOOK_SECRET", "short-secret")])
+            .boot()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("MAILJET_WEBHOOK_SECRET is shorter than 32 characters"),
+            "{error}"
+        );
+        assert!(!error.contains("short-secret"), "{error}");
+    }
+}

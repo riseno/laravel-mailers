@@ -7,9 +7,9 @@ Every public item, setting, option, webhook event and error. The README is the g
 
 | Feature | Adds |
 | --- | --- |
-| `mandrill` | The `mandrill` mailer, `Mandrill`, `mandrill::{Template, SendAt}`, `POST /laravel-mailers/mandrill` |
+| `mandrill` | The `mandrill` mailer, `Mandrill`, `mandrill::Template`, `POST /laravel-mailers/mandrill` |
 | `mailjet` | The `mailjet` mailer, `Mailjet`, `mailjet::Template`, `POST /laravel-mailers/mailjet` |
-| `mailersend` | The `mailersend` mailer, `MailerSend`, `mailersend::{Template, SendAt}`, `POST /laravel-mailers/mailersend` |
+| `mailersend` | The `mailersend` mailer, `MailerSend`, `mailersend::Template`, `POST /laravel-mailers/mailersend` |
 | `mailtrap` | The `mailtrap` mailer, `Mailtrap`, `mailtrap::Template`, `POST /laravel-mailers/mailtrap` |
 
 None is on by default. The crate needs `laravel-rust`'s `database` with a driver (the webhook
@@ -27,17 +27,17 @@ events are stored), which the application's own `laravel-rust` features pick.
 | `Mailtrap { key, sandbox, inbox_id, endpoint }`, `::new(key)`, `::from_env`, `.sandbox(inbox_id)`, `.endpoint` | A Mailtrap mailer's settings |
 | `Category::new(name)`, `.name()` | Option every transport here reads: the email's kind |
 | `Tracking::new()`, `.opens(bool)`, `.clicks(bool)` | Option: this email's tracking |
-| `mandrill::Template::new(name)`, `.variable(name, value)` | Option: a Mandrill template, `messages/send-template` |
-| `mandrill::SendAt::new(Timestamp)` | Option: Mandrill's `send_at` |
-| `mailjet::Template::new(id)`, `.variable(..)` | Option: a Mailjet template |
-| `mailersend::Template::new(id)`, `.variable(..)` | Option: a MailerSend template |
-| `mailersend::SendAt::new(Timestamp)` | Option: MailerSend's `send_at` |
-| `mailtrap::Template::new(uuid)`, `.variable(..)` | Option: a Mailtrap template |
+| `mandrill::Template::new(name)`, `.variable(name, value)`, `.name()`, `.variables()` | Option: a Mandrill template, `messages/send-template` |
+| `mailjet::Template::new(id)`, `.variable(..)`, `.id()`, `.variables()` | Option: a Mailjet template |
+| `mailersend::Template::new(id)`, `.variable(..)`, `.id()`, `.variables()` | Option: a MailerSend template |
+| `mailtrap::Template::new(uuid)`, `.variable(..)`, `.uuid()`, `.variables()` | Option: a Mailtrap template |
 | `Delivered`, `Bounced`, `Complained`, `Opened`, `Clicked`, `Unsubscribed`, `Deferred`, `Rejected` | The Laravel events (below) |
 | `Service` | `Mandrill`, `Mailjet`, `MailerSend`, `Mailtrap`; `as_str()`, `Display` |
 | `ProcessWebhook { ids }` | The queued job, `laravel-mailers.process-webhook`: 5 tries, backoff 10 s, 1 min, 5 min, 30 min |
 | `webhook` | The route handler, for `route!(laravel_mailers::webhook, ..)` |
 | `Error::NotConfigured { mailer, variable }` | A mailer that can't send until `variable` is set |
+| `refused(&error)` | Whether sending the email again can't deliver it, the errors a queued email stops at (below) |
+| `testing::webhook(&app, service, payload)` | A test's webhook delivery of `payload`, the JSON the service sends, signed as the service signs it with the application's secret |
 
 Options that another transport doesn't read are ignored by it, as the framework's are: a
 `mandrill::Template` sent through Mailtrap's mailer is sent without it.
@@ -51,20 +51,26 @@ Options that another transport doesn't read are ignored by it, as the framework'
 | `MAILJET_API_KEY` (or `MAILJET_APIKEY`), `MAILJET_SECRET_KEY` (or `MAILJET_APISECRET`) | The `mailjet` mailer's keys | none |
 | `MAILERSEND_API_KEY` | The `mailersend` mailer's token | none |
 | `MAILTRAP_API_KEY` | The `mailtrap` mailer's token | none |
-| `MAILTRAP_SANDBOX`, `MAILTRAP_INBOX_ID` | Send to this sandbox inbox instead; a sandbox without an inbox, and an inbox without `MAILTRAP_SANDBOX`, fail to send; `MAILTRAP_SANDBOX=false` sends for real | `false`, none |
+| `MAILTRAP_SANDBOX`, `MAILTRAP_INBOX_ID` | `MAILTRAP_SANDBOX=true` sends to the inbox, and fails without one; `MAILTRAP_SANDBOX=false` sends for real, whatever the inbox; an inbox without `MAILTRAP_SANDBOX` fails to send rather than guess | unset, none |
 | `MAILERS_WEBHOOK_PATH` | The webhook routes' prefix | `/laravel-mailers` |
-| `MAILERS_WEBHOOK_RETENTION_DAYS` | How long `mailers:prune` keeps processed events, and the oldest event the webhooks take; keep it over 3 days, MailerSend's retries | `7` |
+| `MAILERS_WEBHOOK_RETENTION_DAYS` | How long `mailers:prune` keeps processed events, and the oldest event the webhooks take; at least 4, as MailerSend retries for 3 days | `7` |
 | `MANDRILL_WEBHOOK_KEY` | The Mandrill webhook's key; without it the route answers 404 | none |
-| `MANDRILL_WEBHOOK_URL` | The URL Mandrill signs, when it isn't `APP_URL` and the route's path | `APP_URL` + path |
-| `MAILJET_WEBHOOK_SECRET` | The secret in the Mailjet webhook's URL | none |
+| `MANDRILL_WEBHOOK_URL` | The URL Mandrill signs, an `http` or `https` URL, when it isn't `APP_URL` and the route's path | `APP_URL` + path |
+| `MAILJET_WEBHOOK_SECRET` | The secret in the Mailjet webhook's URL, at least 32 characters | none |
 | `MAILERSEND_WEBHOOK_SECRET` | The MailerSend webhook's signing secret | none |
 | `MAILTRAP_WEBHOOK_SECRET` | The Mailtrap webhook's signing secret | none |
 
-Endpoints: Mandrill `https://mandrillapp.com/api/1.0` (`messages/send.json`,
-`messages/send-template.json`); Mailjet `https://api.mailjet.com` (`/v3.1/send`, basic auth);
-MailerSend `https://api.mailersend.com` (`/v1/email`, bearer); Mailtrap
-`https://send.api.mailtrap.io/api/send`, sandbox `https://sandbox.api.mailtrap.io/api/send/{inbox_id}`
-(bearer). `endpoint` changes the origin, as for a proxy or Mailtrap's bulk stream.
+The application refuses to start with a retention under 4 days or a `MANDRILL_WEBHOOK_URL` that
+isn't a URL, as with any variable that doesn't parse, and to boot with a `MAILJET_WEBHOOK_SECRET`
+under 32 characters, with a message that leaves the secret out.
+
+Endpoints, each mailer's origin and the path the transport adds: Mandrill `https://mandrillapp.com`
+(`/api/1.0/messages/send.json`, `/api/1.0/messages/send-template.json`); Mailjet
+`https://api.mailjet.com` (`/v3.1/send`, basic auth); MailerSend `https://api.mailersend.com`
+(`/v1/email`, bearer); Mailtrap `https://send.api.mailtrap.io` (`/api/send`), and for a sandbox
+`https://sandbox.api.mailtrap.io` (`/api/send/{inbox_id}`) (bearer). `endpoint` changes the
+origin, as for a proxy, a test's server or Mailtrap's bulk stream, `https://bulk.api.mailtrap.io`.
+A mailer the application defines under a provider's name replaces the provider's.
 
 ## What each email field becomes
 
@@ -81,7 +87,6 @@ MailerSend `https://api.mailersend.com` (`/v1/email`, bearer); Mailtrap
 | `Category` | `tags: [name]` | `CustomCampaign` | `tags` | `category` |
 | `Tracking` | `track_opens`, `track_clicks` | `TrackOpens`, `TrackClicks` (`enabled`/`disabled`) | `settings.track_opens`, `settings.track_clicks` | ignored (per domain) |
 | `Template` | `template_name`, `template_content: []`, `global_merge_vars` | `TemplateID`, `TemplateLanguage: true`, `Variables` | `template_id`, `personalization` for each `To` | `template_uuid`, `template_variables` |
-| `SendAt` | `send_at` (`YYYY-MM-DD HH:MM:SS`, UTC, up to a year) | | `send_at` (Unix seconds, up to 72 h) | |
 | message ID returned | first sent recipient's `_id` | first `To`'s `MessageID` | `X-Message-Id` | first of `message_ids` |
 
 Inline images in an email without HTML go as attachments, as the framework's MIME does. URL
@@ -90,10 +95,13 @@ email's 25 MiB with the others. A download goes to public addresses only: an IP 
 URL, and every address its host resolves to, must not be loopback, private, link-local (such as
 `169.254.169.254`), shared, reserved, documentation or multicast. It follows at most 5
 redirects, each to HTTPS and checked the same way, and doesn't use `HTTPS_PROXY`, which would
-resolve the host itself. Otherwise the send is refused; attach a file from your own network with
-`Attachment::from_storage`, `from_path` or `from_bytes`. A `Category` can't contain line breaks or other control
-characters, as some services put it in a header, and MailerSend's can't contain `:`, which its
-webhook would read back as a `tag`.
+resolve the host itself. Otherwise the send is refused, with what to do instead: for an internal address, attach a file
+from your own network with `Attachment::from_storage`, `from_path` or `from_bytes`. A `Category`
+can't contain line breaks or other control characters, as some services put it in a header, and
+MailerSend's can't contain `:`, which its webhook would read back as a `tag`.
+
+To send later through any service, queue the email with a `delay`:
+`mail::to(..).queue(message).delay(1.day())`.
 
 A template supplies the body, so a message with one and `html`, `text` or `view` fails; Mailtrap's
 also supplies the subject. MailerSend takes at most 5 tags, the `Category` and the `tag`s together.
@@ -102,11 +110,11 @@ also supplies the subject. MailerSend takes at most 5 tags, the `Category` and t
 
 | When | Error | A queued email |
 | --- | --- | --- |
-| The mailer's key isn't set, or Mailtrap's sandbox inbox, or `MAILTRAP_SANDBOX` while `MAILTRAP_INBOX_ID` is | `Error::NotConfigured`: "the `mandrill` mailer can't send until MANDRILL_API_KEY is set" | retries |
+| The mailer's key isn't set, or Mailtrap's sandbox inbox, or `MAILTRAP_SANDBOX` while `MAILTRAP_INBOX_ID` is | `Error::NotConfigured`: "the `mandrill` mailer can't send until MANDRILL_API_KEY is set"; for Mailtrap's, what each value does | retries |
 | The service answers 429 or 5xx (Mandrill: 5xx with `GeneralError` or `ServiceUnavailable`) | the framework's `Rejection`, "Mandrill rejected the email with HTTP 503: .." | retries |
 | The service answers any other 4xx, or Mandrill a 5xx with another error `name` | `Rejection`, marked refused | fails |
 | Every recipient refused (Mandrill `rejected`/`invalid`, MailerSend `ALL_SUPPRESSED`) | the framework's `Refused`, naming each address and why | fails |
-| An option the service can't take: a template with a body, a Mailtrap template with a subject, two reply-to addresses for Mailjet, MailerSend or Mailtrap, over 5 MailerSend tags, a `Category` with a line break (or a `:` for MailerSend), attachments over 25 MiB together, a Mailtrap sandbox whose endpoint is the sending API's, a URL attachment on an internal address | `Refused`, saying what to change | fails |
+| An option the service can't take: a template with a body, a Mailtrap template with a subject, two reply-to addresses for Mailjet, MailerSend or Mailtrap, over 5 MailerSend tags, a `Category` with a line break (or a `:` for MailerSend), attachments over 25 MiB together, a Mailtrap sandbox whose endpoint is the sending API's, a URL attachment on an internal address or redirected to HTTP or more than 5 times | `Refused`, "..: keep one `reply_to`", saying what to change | fails |
 | The response repeats the request's key or token, as an echoing proxy can | an error without the response, so the key stays out of it | retries a 5xx, 408, 409 or 429; fails otherwise |
 | The service can't be reached | the HTTP client's error, "couldn't send the email to Mailjet" | retries |
 
