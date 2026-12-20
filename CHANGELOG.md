@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0
+
+- Requires `laravel-rust` 0.4.0, and its `laravel-rust-queue` pin moves with it. For `laravel-rust` 0.3, stay on 0.1.
+- No other changes: the transports, their features and the webhook store are the same.
+
 ## 0.1.0
 
 Mandrill, Mailjet, MailerSend and Mailtrap mail transports for Laravel Rust, over each service's
