@@ -9,7 +9,7 @@ your application.
 ## At a glance
 
 ```rust,no_run
-// Cargo.toml:  laravel-mailers = { version = "0.2", features = ["mandrill"] }   // mailjet, mailersend, mailtrap
+// Cargo.toml:  laravel-mailers = { version = "0.3", features = ["mandrill"] }   // mailjet, mailersend, mailtrap
 // src/app.rs:  providers.add(laravel_mailers::MailersServiceProvider::new());
 // .env:        MAIL_MAILER=mandrill and MANDRILL_API_KEY=md-...   (Mailjet: MAILJET_API_KEY, MAILJET_SECRET_KEY;
 //              MailerSend: MAILERSEND_API_KEY; Mailtrap: MAILTRAP_API_KEY, MAILTRAP_SANDBOX=true for a testing inbox)
@@ -58,12 +58,12 @@ and the errors.
 
 ## Install
 
-Requirements: Rust 1.99 and `laravel-rust` 0.4.0 with a database driver, as the webhook events
-are stored in your database. For `laravel-rust` 0.3, use `laravel-mailers = "0.1"`. Turn on the services you send through; none is on by default.
+Requirements: Rust 1.99 and `laravel-rust` 0.5.0 with a database driver, as the webhook events
+are stored in your database. For `laravel-rust` 0.4, use `laravel-mailers = "0.2"`; for `laravel-rust` 0.3, use `"0.1"`. Turn on the services you send through; none is on by default.
 
 ```toml
 [dependencies]
-laravel-mailers = { version = "0.2", features = ["mandrill", "mailtrap"] }
+laravel-mailers = { version = "0.3", features = ["mandrill", "mailtrap"] }
 ```
 
 Register the provider in `src/app.rs`, and run `migrate` for the `mailers_webhook_events` table:

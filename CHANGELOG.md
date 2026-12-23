@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Requires `laravel-rust` 0.5.0, and its `laravel-rust-queue` pin moves with it. For `laravel-rust` 0.4, stay on 0.2.
+- No changes to the API: 0.5.0's breaking changes (job dispatch returning an `Option`, `retry_on_lost_connection` removed, new fields on `App`) don't touch this crate. `ProcessWebhook` is dispatched with the result ignored, as before.
+- Laravel 0.5.0 runs a write outside a transaction again after a dropped connection. Each of this crate's is safe to repeat: the event insert is `insert_or_ignore` on the primary key, the error note and the prune are idempotent, and the claim runs inside a transaction.
+
 ## 0.2.0
 
 - Requires `laravel-rust` 0.4.0, and its `laravel-rust-queue` pin moves with it. For `laravel-rust` 0.3, stay on 0.1.
