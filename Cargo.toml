@@ -1,6 +1,6 @@
 [package]
 name = "laravel-mailers"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 description = "Mandrill, Mailjet, MailerSend, Mailtrap and SMTP mail transports for Laravel Rust: each service over its HTTPS API, with metadata, categories, tracking and templates through the framework's message API, and verified webhooks stored once and dispatched as delivered, bounced, complained, opened, clicked, unsubscribed, deferred and rejected events; any SMTP server over pooled TLS connections."
