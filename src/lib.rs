@@ -5,7 +5,8 @@
         feature = "mandrill",
         feature = "mailjet",
         feature = "mailersend",
-        feature = "mailtrap"
+        feature = "mailtrap",
+        feature = "smtp"
     ),
     doc = include_str!("../README.md")
 )]
@@ -14,9 +15,10 @@
         feature = "mandrill",
         feature = "mailjet",
         feature = "mailersend",
-        feature = "mailtrap"
+        feature = "mailtrap",
+        feature = "smtp"
     )),
-    doc = "Mandrill, Mailjet, MailerSend and Mailtrap mail transports for Laravel Rust, each behind its feature, and their webhooks. The README, which these docs show with every feature on, is the guide."
+    doc = "Mandrill, Mailjet, MailerSend, Mailtrap and SMTP mail transports for Laravel Rust, each behind its feature, and the services' webhooks. The README, which these docs show with every feature on, is the guide."
 )]
 
 mod config;
@@ -39,6 +41,8 @@ pub use config::Mailjet;
 pub use config::Mailtrap;
 #[cfg(feature = "mandrill")]
 pub use config::Mandrill;
+#[cfg(feature = "smtp")]
+pub use config::{Encryption, Smtp};
 pub use error::{Error, refused};
 pub use events::{
     Bounced, Clicked, Complained, Deferred, Delivered, Opened, Rejected, Service, Unsubscribed,

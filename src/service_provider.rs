@@ -11,7 +11,7 @@ use crate::{MailersConfig, webhook};
 laravel::db::migrations!(fn migrations = "database/migrations");
 
 /// Registers a mailer for each service whose feature is on (`mandrill`, `mailjet`, `mailersend`,
-/// `mailtrap`), the webhook route `{MAILERS_WEBHOOK_PATH}/{service}` outside the `web` group, the
+/// `mailtrap`, `smtp`), the webhook route `{MAILERS_WEBHOOK_PATH}/{service}` outside the `web` group, the
 /// `mailers_webhook_events` migration, the webhook job, and `mailers:prune`, daily on one server.
 ///
 /// ```
@@ -62,6 +62,8 @@ impl ServiceProvider for MailersServiceProvider {
         config
             .mail
             .add_mailer("mailtrap", crate::Mailtrap::from_env(env));
+        #[cfg(feature = "smtp")]
+        config.mail.add_mailer("smtp", crate::Smtp::from_env(env));
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -96,6 +98,11 @@ impl ServiceProvider for MailersServiceProvider {
                 mailer.name(),
                 settings,
             ))
+        });
+        #[cfg(feature = "smtp")]
+        app.mail().extend("smtp", async |_, mailer| {
+            let settings = mailer.settings::<crate::Smtp>()?.clone();
+            crate::transports::smtp::SmtpTransport::new(mailer.name(), settings)
         });
 
         app.migrations().add(migrations());

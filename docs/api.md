@@ -11,6 +11,7 @@ Every public item, setting, option, webhook event and error. The README is the g
 | `mailjet` | The `mailjet` mailer, `Mailjet`, `mailjet::Template`, `POST /laravel-mailers/mailjet` |
 | `mailersend` | The `mailersend` mailer, `MailerSend`, `mailersend::Template`, `POST /laravel-mailers/mailersend` |
 | `mailtrap` | The `mailtrap` mailer, `Mailtrap`, `mailtrap::Template`, `POST /laravel-mailers/mailtrap` |
+| `smtp` | The `smtp` mailer, `Smtp`, `Encryption` (no webhook: SMTP has none) |
 
 None is on by default. The crate needs `laravel-rust`'s `database` with a driver (the webhook
 events are stored), which the application's own `laravel-rust` features pick.
@@ -25,6 +26,8 @@ events are stored), which the application's own `laravel-rust` features pick.
 | `Mailjet { key, secret, endpoint }`, `::new(key, secret)`, `::from_env`, `.endpoint` | A Mailjet mailer's settings |
 | `MailerSend { key, endpoint }`, `::new(key)`, `::from_env`, `.endpoint` | A MailerSend mailer's settings |
 | `Mailtrap { key, sandbox, inbox_id, endpoint }`, `::new(key)`, `::from_env`, `.sandbox(inbox_id)`, `.endpoint` | A Mailtrap mailer's settings |
+| `Smtp { host, port, encryption, username, password, timeout }`, `::new(host)`, `::from_env`, `.port(..)`, `.encryption(..)`, `.credentials(username, password)`, `.timeout(..)` | An SMTP mailer's settings; `new` is STARTTLS, port 587, no login, 60 seconds |
+| `Encryption::Tls`, `::StartTls`, `::None`; `FromStr` (`tls` or `ssl`, `starttls`, `none`) | How an SMTP mailer encrypts: TLS from the start, STARTTLS the server must offer, or none |
 | `Category::new(name)`, `.name()` | Option every transport here reads: the email's kind |
 | `Tracking::new()`, `.opens(bool)`, `.clicks(bool)` | Option: this email's tracking |
 | `mandrill::Template::new(name)`, `.variable(name, value)`, `.name()`, `.variables()` | Option: a Mandrill template, `messages/send-template` |
@@ -46,12 +49,17 @@ Options that another transport doesn't read are ignored by it, as the framework'
 
 | Variable | Sets | Default |
 | --- | --- | --- |
-| `MAIL_MAILER` | The default mailer: `mandrill`, `mailjet`, `mailersend`, `mailtrap` (the framework's) | `log` |
+| `MAIL_MAILER` | The default mailer: `mandrill`, `mailjet`, `mailersend`, `mailtrap`, `smtp` (the framework's) | `log` |
 | `MANDRILL_API_KEY` (or `MANDRILL_SECRET`) | The `mandrill` mailer's key | none: sending fails |
 | `MAILJET_API_KEY` (or `MAILJET_APIKEY`), `MAILJET_SECRET_KEY` (or `MAILJET_APISECRET`) | The `mailjet` mailer's keys | none |
 | `MAILERSEND_API_KEY` | The `mailersend` mailer's token | none |
 | `MAILTRAP_API_KEY` | The `mailtrap` mailer's token | none |
 | `MAILTRAP_SANDBOX`, `MAILTRAP_INBOX_ID` | `MAILTRAP_SANDBOX=true` sends to the inbox, and fails without one; `MAILTRAP_SANDBOX=false` sends for real, whatever the inbox; an inbox without `MAILTRAP_SANDBOX` fails to send rather than guess | unset, none |
+| `MAIL_HOST` | The `smtp` mailer's server, a host name or IP address, which its certificate must name | none: sending fails |
+| `MAIL_PORT` | Its port | `MAIL_ENCRYPTION`'s: 465, 587 or 25 |
+| `MAIL_ENCRYPTION` | `tls` (or `ssl`), `starttls` or `none` | `tls` on port 465, `starttls` on any other |
+| `MAIL_USERNAME`, `MAIL_PASSWORD` | Its login, `AUTH PLAIN` or `LOGIN`; none without a user name | none |
+| `MAIL_TIMEOUT` | Seconds a send may take, connecting included | `60` |
 | `MAILERS_WEBHOOK_PATH` | The webhook routes' prefix | `/laravel-mailers` |
 | `MAILERS_WEBHOOK_RETENTION_DAYS` | How long `mailers:prune` keeps processed events, and the oldest event the webhooks take; at least 4, as MailerSend retries for 3 days | `7` |
 | `MANDRILL_WEBHOOK_KEY` | The Mandrill webhook's key; without it the route answers 404 | none |
@@ -60,8 +68,8 @@ Options that another transport doesn't read are ignored by it, as the framework'
 | `MAILERSEND_WEBHOOK_SECRET` | The MailerSend webhook's signing secret | none |
 | `MAILTRAP_WEBHOOK_SECRET` | The Mailtrap webhook's signing secret | none |
 
-The application refuses to start with a retention under 4 days or a `MANDRILL_WEBHOOK_URL` that
-isn't a URL, as with any variable that doesn't parse, and to boot with a `MAILJET_WEBHOOK_SECRET`
+The application refuses to start with a retention under 4 days, a `MANDRILL_WEBHOOK_URL` that
+isn't a URL or a `MAIL_ENCRYPTION` that isn't one of the three, as with any variable that doesn't parse, and to boot with a `MAILJET_WEBHOOK_SECRET`
 under 32 characters, with a message that leaves the secret out.
 
 Endpoints, each mailer's origin and the path the transport adds: Mandrill `https://mandrillapp.com`
@@ -100,6 +108,16 @@ from your own network with `Attachment::from_storage`, `from_path` or `from_byte
 can't contain line breaks or other control characters, as some services put it in a header, and
 MailerSend's can't contain `:`, which its webhook would read back as a `tag`.
 
+The `smtp` mailer sends the email as MIME, as the framework writes it for SES, with every field
+in its headers but Bcc, which only the envelope has, and URL attachments downloaded as above. The
+`tag`s, `Category`, `Tracking` and templates are left out. The send returns the `Message-ID`, the
+email's ID at the sender's domain, which stays the same across retries. Each send takes the last
+connection a send left open, if it answers `NOOP` within 5 seconds, or opens one; up to 10 are
+kept, each for a minute, and as many go at once as the application sends. Certificates are checked
+against the platform's trusted authorities, as the framework's HTTP client does. The password
+never appears in `Debug`, a log line or an error, but lettre's own `tracing` feature, which this
+crate leaves off, logs the `AUTH` command at `debug`: don't turn it on.
+
 To send later through any service, queue the email with a `delay`:
 `mail::to(..).queue(message).delay(1.day())`.
 
@@ -117,6 +135,8 @@ also supplies the subject. MailerSend takes at most 5 tags, the `Category` and t
 | An option the service can't take: a template with a body, a Mailtrap template with a subject, two reply-to addresses for Mailjet, MailerSend or Mailtrap, over 5 MailerSend tags, a `Category` with a line break (or a `:` for MailerSend), attachments over 25 MiB together, a Mailtrap sandbox whose endpoint is the sending API's, a URL attachment on an internal address or redirected to HTTP or more than 5 times | `Refused`, "..: keep one `reply_to`", saying what to change | fails |
 | The response repeats the request's key or token, as an echoing proxy can | an error without the response, so the key stays out of it | retries a 5xx, 408, 409 or 429; fails otherwise |
 | The service can't be reached | the HTTP client's error, "couldn't send the email to Mailjet" | retries |
+| SMTP: a `5xx` reply: a refused login (534, 535, 538), a login or STARTTLS required (530), too large (552), a refused recipient or sender | `Refused`, "smtp.example.com:587 refused the login (535 5.7.8 ..): check MAIL_USERNAME and MAIL_PASSWORD", with the server's reply unless it repeats the password | fails |
+| SMTP: a `4xx` reply, a server that can't be reached, TLS that fails (an untrusted certificate, or `tls` to a port that starts in plain text), no STARTTLS or login offered, or no answer within `MAIL_TIMEOUT` | an error saying what to set, such as "if it starts in plain text (usually port 587 or 25), set MAIL_ENCRYPTION=starttls" | retries |
 
 ## The webhook route
 

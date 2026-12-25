@@ -5,7 +5,8 @@
         feature = "mandrill",
         feature = "mailjet",
         feature = "mailersend",
-        feature = "mailtrap"
+        feature = "mailtrap",
+        feature = "smtp"
     )),
     allow(
         dead_code,
@@ -22,6 +23,8 @@ pub mod mailtrap;
 #[cfg(feature = "mandrill")]
 pub mod mandrill;
 mod options;
+#[cfg(feature = "smtp")]
+pub(crate) mod smtp;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -60,40 +63,67 @@ pub(crate) struct Clients {
     /// The client the framework's own transports use: no redirects, so a key only reaches the
     /// service, and no retries of its own, so a queued email's tries are the only ones.
     pub(crate) api: Client,
-    /// The client that downloads URL attachments. It connects only to public addresses and
-    /// follows at most 5 redirects, each to HTTPS and checked the same way, so an attachment's
-    /// URL can't reach the application's own network, such as a cloud's metadata address, and
-    /// mail what it finds there. It ignores `HTTPS_PROXY`, as a proxy would resolve the host
-    /// instead.
-    downloads: Client,
+    downloads: Downloads,
 }
 
 impl Clients {
     pub(crate) fn new() -> Self {
         Self {
             api: Client::for_provider(),
-            downloads: Client::new().configure_transport(|transport| {
-                transport
-                    .no_proxy()
-                    .dns_resolver(Arc::new(PublicResolver))
-                    .redirect(redirect::Policy::custom(|attempt| {
-                        match follows(attempt.url(), attempt.previous().len()) {
-                            Ok(()) => attempt.follow(),
-                            Err(blocked) => attempt.error(blocked),
-                        }
-                    }))
-            }),
+            downloads: Downloads::new(),
         }
     }
 
     /// The email's attachments and inline images. Without HTML nothing shows an inline image,
     /// so it goes as an attachment, as `Email::to_mime` does it.
     pub(crate) async fn files(&self, email: &Email) -> laravel::Result<Vec<File>> {
-        let mut files = Vec::with_capacity(email.attachments().len());
+        let contents = self.downloads.contents(email).await?;
+
+        Ok(email
+            .attachments()
+            .iter()
+            .zip(contents)
+            .map(|(attachment, bytes)| File {
+                name: attachment.file_name().to_owned(),
+                mime: attachment.mime_type().to_owned(),
+                content_id: attachment
+                    .content_id()
+                    .filter(|_| email.html().is_some())
+                    .map(str::to_owned),
+                content: STANDARD.encode(bytes),
+            })
+            .collect())
+    }
+}
+
+/// The client that downloads URL attachments. It connects only to public addresses and follows
+/// at most 5 redirects, each to HTTPS and checked the same way, so an attachment's URL can't
+/// reach the application's own network, such as a cloud's metadata address, and mail what it
+/// finds there. It ignores `HTTPS_PROXY`, as a proxy would resolve the host instead.
+pub(crate) struct Downloads(Client);
+
+impl Downloads {
+    pub(crate) fn new() -> Self {
+        Self(Client::new().configure_transport(|transport| {
+            transport
+                .no_proxy()
+                .dns_resolver(Arc::new(PublicResolver))
+                .redirect(redirect::Policy::custom(|attempt| {
+                    match follows(attempt.url(), attempt.previous().len()) {
+                        Ok(()) => attempt.follow(),
+                        Err(blocked) => attempt.error(blocked),
+                    }
+                }))
+        }))
+    }
+
+    /// Each attachment's contents, in the email's order. None of the four services fetches a URL
+    /// itself, and the framework's own MIME downloads from any address, so a URL attachment is
+    /// downloaded here, within what's left of the email's 25 MiB.
+    pub(crate) async fn contents(&self, email: &Email) -> laravel::Result<Vec<Bytes>> {
+        let mut contents = Vec::with_capacity(email.attachments().len());
         let mut remaining = ATTACHMENTS_LIMIT;
         for attachment in email.attachments() {
-            // None of the four services fetches a URL itself, so a URL attachment is downloaded
-            // here, within what's left of the email's 25 MiB.
             let bytes = match attachment.url() {
                 Some(url) => {
                     self.download(url, attachment.file_name(), remaining)
@@ -104,19 +134,10 @@ impl Clients {
             remaining = remaining
                 .checked_sub(bytes.len())
                 .ok_or_else(|| too_large(attachment.file_name()))?;
-            let content = STANDARD.encode(bytes);
-            files.push(File {
-                name: attachment.file_name().to_owned(),
-                mime: attachment.mime_type().to_owned(),
-                content_id: attachment
-                    .content_id()
-                    .filter(|_| email.html().is_some())
-                    .map(str::to_owned),
-                content,
-            });
+            contents.push(bytes);
         }
 
-        Ok(files)
+        Ok(contents)
     }
 
     /// Downloads a URL attachment from a public address, stopping past `limit` bytes. Errors
@@ -132,7 +153,7 @@ impl Clients {
             return Err(refusal(&blocked));
         }
         let response = self
-            .downloads
+            .0
             .get(url)
             .ensure_successful()
             .stream()

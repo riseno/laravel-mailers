@@ -30,9 +30,27 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --lib --no-default-features --features laravel/database-sqlite -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features smtp,laravel/database-sqlite -- -D warnings
       - run: cargo test
+      # The SMTP tests' Mailpit: logins checked, also in plain text, and STARTTLS on a certificate
+      # made here, which nothing trusts.
+      - name: Start Mailpit
+        run: |
+          mkdir -p "$RUNNER_TEMP/mailpit"
+          cd "$RUNNER_TEMP/mailpit"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=mailpit.test -keyout key.pem -out cert.pem
+          echo 'ada:lovelace-1815' > auth
+          chmod 644 key.pem cert.pem auth
+          docker run -d --name mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 -v "$PWD:/config:ro" \
+            -e MP_SMTP_AUTH_FILE=/config/auth -e MP_SMTP_AUTH_ALLOW_INSECURE=true \
+            -e MP_SMTP_TLS_CERT=/config/cert.pem -e MP_SMTP_TLS_KEY=/config/key.pem -e MP_SMTP_DISABLE_RDNS=true \
+            axllent/mailpit:v1.31.1
+          timeout 30 sh -c 'until curl -sf http://127.0.0.1:8025/api/v1/info > /dev/null; do sleep 1; done'
       - run: cargo test --all-features
-      - run: cargo doc --no-deps --features mandrill,mailjet,mailersend,mailtrap,laravel/database-sqlite
+        env:
+          TEST_MAILPIT_SMTP: 127.0.0.1:1025
+          TEST_MAILPIT_API: http://127.0.0.1:8025
+      - run: cargo doc --no-deps --features mandrill,mailjet,mailersend,mailtrap,smtp,laravel/database-sqlite
         env:
           RUSTDOCFLAGS: -D warnings
 

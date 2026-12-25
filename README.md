@@ -4,15 +4,16 @@ Mandrill, Mailjet, MailerSend and Mailtrap mail transports for
 [Laravel Rust](https://laravel.com/rust), over each service's HTTPS API: metadata, categories,
 tracking and templates through the framework's own message API, and each service's webhooks
 verified, stored once, queued and dispatched as Laravel events, so bounces and complaints reach
-your application.
+your application. And SMTP, for your own mail server, a provider's relay or Mailpit.
 
 ## At a glance
 
 ```rust,no_run
-// Cargo.toml:  laravel-mailers = { version = "0.3", features = ["mandrill"] }   // mailjet, mailersend, mailtrap
+// Cargo.toml:  laravel-mailers = { version = "0.3", features = ["mandrill"] }   // mailjet, mailersend, mailtrap, smtp
 // src/app.rs:  providers.add(laravel_mailers::MailersServiceProvider::new());
 // .env:        MAIL_MAILER=mandrill and MANDRILL_API_KEY=md-...   (Mailjet: MAILJET_API_KEY, MAILJET_SECRET_KEY;
-//              MailerSend: MAILERSEND_API_KEY; Mailtrap: MAILTRAP_API_KEY, MAILTRAP_SANDBOX=true for a testing inbox)
+//              MailerSend: MAILERSEND_API_KEY; Mailtrap: MAILTRAP_API_KEY, MAILTRAP_SANDBOX=true for a testing inbox;
+//              SMTP: MAIL_HOST, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD, MAIL_ENCRYPTION)
 use laravel::event::{Event, listener};
 use laravel::{mail::{self, Message}, time::ToSpan};
 use laravel_mailers::{Bounced, Category, Tracking, mandrill};
@@ -47,6 +48,7 @@ and the errors.
 - [Mailjet](#mailjet)
 - [MailerSend](#mailersend)
 - [Mailtrap](#mailtrap)
+- [Send over SMTP](#send-over-smtp)
 - [Send later](#send-later)
 - [Handle bounces and complaints](#handle-bounces-and-complaints)
 - [Send through a second account](#send-through-a-second-account)
@@ -253,10 +255,39 @@ let message = Message::new()
 MAILTRAP_WEBHOOK_SECRET=...
 ```
 
+## Send over SMTP
+
+Turn on the `smtp` feature, and set Laravel's variables. Each send reuses a connection the last
+one left open, or opens one, so many requests and jobs send at once:
+
+```ini
+MAIL_MAILER=smtp
+MAIL_HOST=smtp.example.com
+MAIL_PORT=587
+MAIL_USERNAME=apps@example.com
+MAIL_PASSWORD=...
+MAIL_ENCRYPTION=starttls         # tls: TLS from the start (465); none: Mailpit, on port 1025
+```
+
+```rust,no_run
+use laravel::mail::{self, Message};
+
+# async fn example() -> laravel::Result<()> {
+let sent = mail::mailer("smtp").to("ada@example.com").send(Message::new().subject("Hi").text("Hello")).await?;
+println!("{:?}", sent.id());     // the Message-ID, the same on each retry
+# Ok(()) }
+```
+
+Without `MAIL_ENCRYPTION`, port 465 is `tls` and any other `starttls`, which the server must offer:
+the mailer never sends in plain text unless it says `none`. A refused login, recipient or size
+fails at once with what to change; a server that can't be reached, a TLS failure, a 4xx reply and
+a send over `MAIL_TIMEOUT` (60 seconds) are retried. The `tag`s, `Category` and `Tracking` are left
+out, as SMTP has nowhere to put them.
+
 ## Send later
 
 Queue the email with a `delay`, a span such as `1.day()` or a timestamp. A queue worker sends it
-then, through any of the four mailers:
+then, through any of the mailers:
 
 ```rust,no_run
 use laravel::mail::{self, Message};
@@ -413,6 +444,8 @@ testing::webhook(&app, Service::Mailtrap, bounce).await.assert_ok();
 | `MAIL_MAILER=mandrill`, `MANDRILL_SECRET` (therobfonz/laravel-mandrill-driver) | The same |
 | `MAILJET_APIKEY`, `MAILJET_APISECRET` (mailjet/laravel-mailjet) | The same |
 | `MAILTRAP_HOST=sandbox.api.mailtrap.io` (railsware/mailtrap-php) | `MAILTRAP_SANDBOX=true` |
+| `MAIL_MAILER=smtp`, `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD` | The same |
+| `MAIL_ENCRYPTION=tls` on port 587, which Laravel PHP sends with STARTTLS | `MAIL_ENCRYPTION=starttls`: `tls` is TLS from the start |
 | `new Envelope(metadata: [..])` | `.tag(name, value)` on the message |
 | `new Envelope(tags: [..])` | One `Category`, as Mailjet and Mailtrap take one |
 | `Mail::to(..)->later($when, ..)` | `mail::to(..).queue(..).delay(..)` |
@@ -426,6 +459,9 @@ testing::webhook(&app, Service::Mailtrap, bounce).await.assert_ok();
 - Per-recipient merge variables, Mandrill subaccounts and IP pools, Mailjet's sandbox mode and
   Mailtrap's batch sending.
 - One webhook secret per service.
+- SMTP: `MAIL_URL`, `MAIL_EHLO_DOMAIN` (the greeting names `[127.0.0.1]`), turning certificate
+  checks off, DKIM signing, and a limit on connections at once.
 
 Testing the crate: `cargo test --all-features` runs on SQLite; `TEST_DATABASE_URL` runs the
-database tests on PostgreSQL or MySQL. No test reaches a service.
+database tests on PostgreSQL or MySQL, and `TEST_MAILPIT_SMTP` with `TEST_MAILPIT_API` the SMTP
+tests on Mailpit, as `.github/workflows/ci.yml` starts it. No test reaches a service.

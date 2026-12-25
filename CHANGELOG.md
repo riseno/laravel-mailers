@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- The `smtp` feature: the `smtp` mailer, configured from Laravel's `MAIL_HOST`, `MAIL_PORT`,
+  `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION` (`tls`, `starttls` or `none`) and
+  `MAIL_TIMEOUT`, or `Smtp::new(host)` with `.port`, `.encryption`, `.credentials` and `.timeout`
+  for another mailer. Without `MAIL_ENCRYPTION`, port 465 is TLS and any other STARTTLS, never
+  plain text. It's lettre over rustls, with the platform's certificate checks.
+- Connections are kept for the next send, up to 10 for a minute each, and sends at once open
+  their own. A whole send, connecting included, has `MAIL_TIMEOUT` (60 seconds).
+- A refused login, recipient or size fails a queued email at once; a 4xx reply, an unreachable
+  server, a TLS failure and a timeout retry. Each error says what to set, and leaves the password
+  out, also when the server's reply repeats it. URL attachments are downloaded from public
+  addresses only, as for the services.
+
 ## 0.3.0
 
 - Requires `laravel-rust` 0.5.0, and its `laravel-rust-queue` pin moves with it. For `laravel-rust` 0.4, stay on 0.2.

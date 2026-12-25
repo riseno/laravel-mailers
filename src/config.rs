@@ -7,10 +7,13 @@ use std::str::FromStr;
     feature = "mandrill",
     feature = "mailjet",
     feature = "mailersend",
-    feature = "mailtrap"
+    feature = "mailtrap",
+    feature = "smtp"
 ))]
 use laravel::config::mail::MailerConfig;
 use laravel::config::{Env, Section};
+#[cfg(feature = "smtp")]
+use laravel::time::ExactDuration;
 use laravel::time::{Timestamp, ToSpan};
 
 /// Where the webhooks are, the secrets that prove each service sent them, and how long their
@@ -184,7 +187,8 @@ impl fmt::Debug for MailersConfig {
     feature = "mandrill",
     feature = "mailjet",
     feature = "mailersend",
-    feature = "mailtrap"
+    feature = "mailtrap",
+    feature = "smtp"
 ))]
 fn redacted(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| "[redacted]")
@@ -553,6 +557,204 @@ impl From<Mailtrap> for MailerConfig {
     }
 }
 
+/// A mailer that sends over SMTP, with the `smtp` feature: to a self-hosted server, a provider's
+/// relay, or Mailpit in development.
+///
+/// The provider defines the `smtp` mailer from `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`,
+/// `MAIL_PASSWORD`, `MAIL_ENCRYPTION` and `MAIL_TIMEOUT` (see [`from_env`](Self::from_env)). Add
+/// another for a second server:
+///
+/// ```
+/// use laravel::config::mail::Mail;
+/// use laravel_mailers::{Encryption, Smtp};
+///
+/// let mut mail = Mail::default();
+/// mail.add_mailer("relay", Smtp::new("smtp.example.com").encryption(Encryption::Tls).credentials("apps", "secret"));
+/// ```
+#[cfg(feature = "smtp")]
+#[derive(Clone)]
+pub struct Smtp {
+    /// The server's host name or IP address. Over TLS, its certificate must name it.
+    pub host: String,
+    /// The port. `None` takes the encryption's: 465 for `Tls`, 587 for `StartTls`, 25 for `None`.
+    pub port: Option<u16>,
+    /// How the connection is encrypted.
+    pub encryption: Encryption,
+    /// The login's user name. Without one, the mailer sends without logging in.
+    pub username: Option<String>,
+    /// The login's password. `Debug` never shows it, nor does an error.
+    pub password: Option<String>,
+    /// How long one send may take, connecting included.
+    pub timeout: ExactDuration,
+}
+
+#[cfg(feature = "smtp")]
+impl Smtp {
+    /// A mailer for this server, with STARTTLS on port 587, no login, and 60 seconds a send.
+    ///
+    /// ```
+    /// let smtp = laravel_mailers::Smtp::new("smtp.example.com");
+    /// ```
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port: None,
+            encryption: Encryption::StartTls,
+            username: None,
+            password: None,
+            timeout: std::time::Duration::from_secs(60).into(),
+        }
+    }
+
+    /// A mailer from Laravel's variables: `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`,
+    /// `MAIL_PASSWORD`, `MAIL_ENCRYPTION` (`tls`, `starttls` or `none`; `tls` unset on port 465,
+    /// and `starttls` on any other) and `MAIL_TIMEOUT`, in seconds. Sending without a host fails;
+    /// a value that doesn't parse stops the application.
+    ///
+    /// ```
+    /// use laravel::config::Env;
+    /// use laravel_mailers::{Encryption, Smtp};
+    ///
+    /// let smtp = Smtp::from_env(&Env::from_iter([("MAIL_HOST", "smtp.example.com"), ("MAIL_PORT", "465")]));
+    /// assert_eq!(smtp.encryption, Encryption::Tls);
+    /// ```
+    pub fn from_env(env: &Env) -> Self {
+        let port = env.get("MAIL_PORT");
+        let mut smtp = Self::new(env.get::<String>("MAIL_HOST").unwrap_or_default());
+        smtp.port = port;
+        smtp.encryption = env.get("MAIL_ENCRYPTION").unwrap_or(if port == Some(465) {
+            Encryption::Tls
+        } else {
+            Encryption::StartTls
+        });
+        smtp.username = env.get("MAIL_USERNAME");
+        smtp.password = env.get("MAIL_PASSWORD");
+        if let Some(seconds) = env.get("MAIL_TIMEOUT") {
+            smtp.timeout = std::time::Duration::from_secs(seconds).into();
+        }
+
+        smtp
+    }
+
+    /// Connect to this port instead of the encryption's.
+    ///
+    /// ```
+    /// let mailpit = laravel_mailers::Smtp::new("127.0.0.1").port(1025);
+    /// ```
+    #[must_use]
+    pub const fn port(mut self, port: u16) -> Self {
+        self.port = Some(port);
+        self
+    }
+
+    /// Encrypt the connection this way.
+    ///
+    /// ```
+    /// use laravel_mailers::{Encryption, Smtp};
+    ///
+    /// let smtp = Smtp::new("smtp.example.com").encryption(Encryption::Tls);
+    /// ```
+    #[must_use]
+    pub const fn encryption(mut self, encryption: Encryption) -> Self {
+        self.encryption = encryption;
+        self
+    }
+
+    /// Log in with this user name and password, with `AUTH PLAIN` or `LOGIN`.
+    ///
+    /// ```
+    /// let smtp = laravel_mailers::Smtp::new("smtp.example.com").credentials("apps", "secret");
+    /// ```
+    #[must_use]
+    pub fn credentials(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
+        self.username = Some(username.into());
+        self.password = Some(password.into());
+        self
+    }
+
+    /// Give each send this long, connecting included.
+    ///
+    /// ```
+    /// use laravel::time::ToSpan;
+    ///
+    /// let smtp = laravel_mailers::Smtp::new("smtp.example.com").timeout(10.seconds());
+    /// ```
+    #[must_use]
+    pub fn timeout(mut self, timeout: impl Into<ExactDuration>) -> Self {
+        self.timeout = timeout.into();
+        self
+    }
+}
+
+#[cfg(feature = "smtp")]
+impl fmt::Debug for Smtp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Smtp")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("encryption", &self.encryption)
+            .field("username", &self.username)
+            .field("password", &redacted(&self.password))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+#[cfg(feature = "smtp")]
+impl From<Smtp> for MailerConfig {
+    fn from(mailer: Smtp) -> Self {
+        Self::custom("smtp").settings(mailer).into()
+    }
+}
+
+/// How an SMTP mailer encrypts its connection, as `MAIL_ENCRYPTION` names it.
+///
+/// ```
+/// use laravel_mailers::Encryption;
+///
+/// assert_eq!("starttls".parse::<Encryption>(), Ok(Encryption::StartTls));
+/// ```
+#[cfg(feature = "smtp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encryption {
+    /// TLS from the first byte, `tls` (or `ssl`): usually port 465.
+    Tls,
+    /// Plain text until STARTTLS, which the server must offer, `starttls`: usually port 587.
+    StartTls,
+    /// None, `none`: for a server on the same machine or network, such as Mailpit. The password and
+    /// the email travel as they are.
+    None,
+}
+
+#[cfg(feature = "smtp")]
+impl Encryption {
+    /// The port its servers usually listen on.
+    pub(crate) const fn port(self) -> u16 {
+        match self {
+            Self::Tls => 465,
+            Self::StartTls => 587,
+            Self::None => 25,
+        }
+    }
+}
+
+#[cfg(feature = "smtp")]
+impl FromStr for Encryption {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "tls" | "ssl" => Ok(Self::Tls),
+            "starttls" => Ok(Self::StartTls),
+            "none" => Ok(Self::None),
+            _ => Err(
+                "use `tls` (TLS from the start, usually port 465), `starttls` (usually port 587) or `none` (a local server such as Mailpit)"
+                    .into(),
+            ),
+        }
+    }
+}
+
 /// The first of these variables that's set, or an empty string.
 #[cfg(any(
     feature = "mandrill",
@@ -585,6 +787,7 @@ mod tests {
             ("MAILJET_WEBHOOK_SECRET", "hook-secret-6"),
             ("MAILERSEND_WEBHOOK_SECRET", "hook-secret-7"),
             ("MAILTRAP_WEBHOOK_SECRET", "hook-secret-8"),
+            ("MAIL_PASSWORD", "smtp-secret-9"),
         ]);
         #[allow(unused_mut, reason = "each feature adds its mailer's settings")]
         let mut debug = format!("{:?}", MailersConfig::from_env(&env));
@@ -596,8 +799,10 @@ mod tests {
         debug.push_str(&format!("{:?}", MailerSend::from_env(&env)));
         #[cfg(feature = "mailtrap")]
         debug.push_str(&format!("{:?}", Mailtrap::from_env(&env)));
+        #[cfg(feature = "smtp")]
+        debug.push_str(&format!("{:?}", Smtp::from_env(&env)));
 
-        for n in 1..=8 {
+        for n in 1..=9 {
             assert!(!debug.contains(&format!("secret-{n}")), "{debug}");
         }
     }
@@ -673,5 +878,88 @@ mod tests {
         let env = Env::from_iter([("MAILTRAP_SANDBOX", "ture")]);
         let _ = Mailtrap::from_env(&env);
         assert!(env.validate().is_err());
+    }
+
+    /// The variables a Laravel PHP application's `.env` has, in any letter case for the
+    /// encryption, and Sail's `null` for no value.
+    #[cfg(feature = "smtp")]
+    #[test]
+    fn an_smtp_mailer_reads_laravels_variables() {
+        let env = Env::from_iter([
+            ("MAIL_HOST", "smtp.example.com"),
+            ("MAIL_PORT", "2525"),
+            ("MAIL_USERNAME", "apps"),
+            ("MAIL_PASSWORD", "secret"),
+            ("MAIL_ENCRYPTION", "STARTTLS"),
+            ("MAIL_TIMEOUT", "5"),
+        ]);
+        let smtp = Smtp::from_env(&env);
+        assert_eq!(smtp.host, "smtp.example.com");
+        assert_eq!(smtp.port, Some(2525));
+        assert_eq!(smtp.encryption, Encryption::StartTls);
+        assert_eq!(smtp.username.as_deref(), Some("apps"));
+        assert_eq!(smtp.password.as_deref(), Some("secret"));
+        assert_eq!(smtp.timeout, 5.seconds());
+        assert!(env.validate().is_ok());
+
+        let mailpit = Smtp::from_env(&Env::from_iter([
+            ("MAIL_HOST", "mailpit"),
+            ("MAIL_PORT", "1025"),
+            ("MAIL_USERNAME", "null"),
+            ("MAIL_PASSWORD", "null"),
+            ("MAIL_ENCRYPTION", "none"),
+        ]));
+        assert_eq!(mailpit.encryption, Encryption::None);
+        assert_eq!((mailpit.username, mailpit.password), (None, None));
+        assert_eq!(mailpit.timeout, 60.seconds());
+    }
+
+    /// Without `MAIL_ENCRYPTION`, the port decides, as in Laravel PHP: TLS on 465, STARTTLS on any
+    /// other, never none. `ssl`, as Laravel PHP applications set it for 465, is `tls`.
+    #[cfg(feature = "smtp")]
+    #[test]
+    fn an_smtp_mailers_encryption_follows_the_port_unless_set() {
+        for (port, encryption) in [
+            (None, Encryption::StartTls),
+            (Some("465"), Encryption::Tls),
+            (Some("587"), Encryption::StartTls),
+            (Some("1025"), Encryption::StartTls),
+        ] {
+            let env = Env::from_iter(port.map(|port| ("MAIL_PORT", port)));
+            assert_eq!(Smtp::from_env(&env).encryption, encryption, "{port:?}");
+        }
+        let env = Env::from_iter([("MAIL_ENCRYPTION", "ssl")]);
+        assert_eq!(Smtp::from_env(&env).encryption, Encryption::Tls);
+        assert_eq!(Smtp::from_env(&env).port, None);
+        assert_eq!(Encryption::Tls.port(), 465);
+    }
+
+    /// A typo stops the application rather than send in plain text or to the wrong port, with
+    /// what the variable takes.
+    #[cfg(feature = "smtp")]
+    #[test]
+    fn an_smtp_variable_that_doesnt_parse_stops_the_application() {
+        for (name, value, says) in [
+            (
+                "MAIL_ENCRYPTION",
+                "tsl",
+                "use `tls` (TLS from the start, usually port 465), `starttls` (usually port 587) or `none`",
+            ),
+            (
+                "MAIL_PORT",
+                "70000",
+                "`MAIL_PORT` is set to `70000`, which is invalid",
+            ),
+            (
+                "MAIL_TIMEOUT",
+                "30s",
+                "`MAIL_TIMEOUT` is set to `30s`, which is invalid",
+            ),
+        ] {
+            let env = Env::from_iter([(name, value)]);
+            let _ = Smtp::from_env(&env);
+            let error = env.validate().unwrap_err().to_string();
+            assert!(error.contains(says), "{error}");
+        }
     }
 }
