@@ -35,8 +35,9 @@ use laravel::axum::body::Bytes;
 use laravel::http::client::reqwest::{dns, redirect};
 use laravel::http::client::{self, Client};
 use laravel::mail::{Address, Email};
+use laravel::queue::Refused;
 use laravel::stream::StreamExt as _;
-use laravel_queue::queue::delivery::{Refused, Rejection};
+use laravel_queue::queue::delivery::Rejection;
 use serde_json::{Map, Value, json};
 use url::{Host, Url};
 
@@ -449,7 +450,7 @@ pub(crate) fn rejection(
 /// A message that sending again can't deliver, such as one the service refused every recipient
 /// of. A queued email fails without another attempt.
 pub(crate) fn refused(message: String) -> laravel::Error {
-    laravel::Error::new(500, Refused(message))
+    laravel::Error::new(500, Refused::new(message))
 }
 
 /// A request that got no response, which a queued email retries.

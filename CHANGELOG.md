@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+Released on 2026-12-27.
+
+- Supports `laravel-rust` 0.7.0, which it now requires, and its `laravel-rust-queue` pin moves with it. For `laravel-rust` 0.5, stay on 0.3. There is no release for `laravel-rust` 0.6.
+- No changes to the API: the only forced change is inside the crate, where 0.7.0's `Refused` is made with `Refused::new`.
+
 ## 0.3.1
 
 Released on 2026-12-25.
